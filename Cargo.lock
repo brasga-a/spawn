@@ -434,6 +434,7 @@ dependencies = [
  "spawn-input",
  "spawn-math",
  "spawn-platform",
+ "spawn-profiler",
  "spawn-render",
 ]
 

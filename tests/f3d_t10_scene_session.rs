@@ -1180,3 +1180,53 @@ fn f3d_t10_render_surface_rejects_unknown_and_stale_handles() {
 
     let _ = renderer.close().unwrap();
 }
+
+#[test]
+fn frame_loop_records_stable_profiler_scopes_per_iteration() {
+    use spawn_engine::frame_scopes;
+
+    // libtest runs each test on its own thread, and scopes are thread-local.
+    spawn_profiler::drain_thread_scopes(&mut Vec::new());
+
+    let tick_dt = FixedStepConfig::default().tick_duration();
+    let mut backend = Mock3dBackend::new();
+    for _ in 0..3 {
+        backend.steps.push_back(Step {
+            elapsed: tick_dt,
+            events: Vec::new(),
+        });
+    }
+    // The fourth pump finds no step and delivers `CloseRequested`.
+    let summary = run_session(&RuntimeOptions::default(), &mut backend).unwrap();
+    assert_eq!(summary.exit_reason, ExitReason::CloseRequested);
+    let rendered = summary.frames_presented + summary.frames_suspended + summary.frames_skipped;
+    assert_eq!(rendered, 3);
+
+    let mut stats = Vec::new();
+    spawn_profiler::drain_thread_scopes(&mut stats);
+    if !spawn_profiler::TIMING_ENABLED {
+        assert!(stats.is_empty());
+        return;
+    }
+    let calls = |name: &str| {
+        stats
+            .iter()
+            .find(|scope| scope.name == name)
+            .map_or(0, |scope| scope.calls)
+    };
+    assert_eq!(
+        calls(frame_scopes::FRAME),
+        4,
+        "every iteration, including the exiting one"
+    );
+    assert_eq!(calls(frame_scopes::EVENTS), 4);
+    assert_eq!(calls(frame_scopes::SIMULATE), 4);
+    assert_eq!(calls(frame_scopes::EXTRACT), rendered);
+    assert_eq!(calls(frame_scopes::RENDER), rendered);
+    for scope in &stats {
+        assert!(
+            scope.min <= scope.max && scope.max <= scope.total,
+            "{scope:?}"
+        );
+    }
+}

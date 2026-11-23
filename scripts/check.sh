@@ -48,6 +48,10 @@ RUSTDOCFLAGS="-D warnings" run cargo doc -p spawn-platform --features wayland --
 run cargo clippy -p spawn-render --features vulkan --all-targets -- -D warnings
 run cargo test -p spawn-render --features vulkan
 RUSTDOCFLAGS="-D warnings" run cargo doc -p spawn-render --features vulkan --no-deps
+# spawn-profiler without `timing` (the workspace run enables it through the
+# root `profiling` feature), so the disabled no-op mode is linted and tested.
+run cargo clippy -p spawn-profiler --all-targets -- -D warnings
+run cargo test -p spawn-profiler
 # GPU tests (real device through VK_EXT_headless_surface) need hardware and are
 # opt-in: cargo test -p spawn-render --features vulkan -- --ignored
 run cargo deny check

@@ -61,7 +61,14 @@ spawn-core = { version = "0.1.0", path = "crates/spawn-core", default-features =
 spawn-input = { version = "0.1.0", path = "crates/spawn-input", default-features = false }
 spawn-math = { version = "0.1.0", path = "crates/spawn-math", default-features = false }
 spawn-platform = { version = "0.1.0", path = "crates/spawn-platform", default-features = false }
+spawn-profiler = { version = "0.1.0", path = "crates/spawn-profiler", default-features = false }
 spawn-render = { version = "0.1.0", path = "crates/spawn-render", default-features = false }
+
+[features]
+default = ["profiling"]
+# Frame-loop timing scopes (spawn-profiler `timing`). Build with
+# `--no-default-features` to compile every timer out.
+profiling = ["spawn-profiler/timing"]
 
 [dev-dependencies]
 insta = { workspace = true }

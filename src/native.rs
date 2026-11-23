@@ -7,8 +7,9 @@ use crate::error::{EngineError, EngineErrorKind};
 use crate::options::RuntimeOptions;
 use crate::runtime::SessionSummary;
 
-/// Runs the native runtime with `options`, writing startup, runtime, and
-/// shutdown diagnostics to `stderr` (`std` only, ADR-0009).
+/// Runs the native runtime with `options`, logging startup, runtime, frame
+/// timing and shutdown diagnostics through the `spawn-profiler` facade
+/// (ADR-0009) at `options.log_level`.
 ///
 /// # Errors
 ///
@@ -50,6 +51,7 @@ mod linux {
         CursorGrabMode, Event, PhysicalSize, Platform, PlatformErrorKind, PumpMode, Window,
         WindowDescriptor, WindowEvent, WindowId,
     };
+    use spawn_profiler::{ScopeStats, debug, info, warn};
     use spawn_render::{
         CameraRelativeView, ClearColor, FrameOutcome, GpuAllocatorStats,
         GraphicsPipelineDescriptor, MeshDescriptor, MeshDraw, MeshHandle, PipelineHandle,
@@ -61,7 +63,7 @@ mod linux {
     use crate::error::{EngineError, EngineErrorKind};
     use crate::options::{RuntimeOptions, read_cooked_shader_bounded};
     use crate::runtime::{
-        RenderSurface, RuntimeBackend, SessionSummary, WindowSurface, run_session,
+        RenderSurface, RuntimeBackend, SessionSummary, WindowSurface, frame_scopes, run_session,
     };
     use crate::scene::{MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT};
 
@@ -178,6 +180,8 @@ mod linux {
         last_report: Duration,
         latest_pose: Option<FreeCameraPose>,
         latest_grab: CursorGrabMode,
+        /// Reused drain buffer for frame timing scopes (no per-report allocation).
+        scope_stats: Vec<ScopeStats>,
     }
 
     impl LinuxBackend {
@@ -187,7 +191,46 @@ mod linux {
                 last_report: Duration::ZERO,
                 latest_pose: None,
                 latest_grab: CursorGrabMode::None,
+                scope_stats: Vec::new(),
             }
+        }
+
+        /// Logs the timing scopes recorded since the previous report: one
+        /// `info` summary of whole frames and one `debug` line per scope.
+        fn report_frame_timing(&mut self, interval: Duration) {
+            self.scope_stats.clear();
+            spawn_profiler::drain_thread_scopes(&mut self.scope_stats);
+            for stats in &self.scope_stats {
+                if stats.name == frame_scopes::FRAME {
+                    let fps = stats.calls as f64 / interval.as_secs_f64().max(f64::EPSILON);
+                    info!(
+                        "frame timing";
+                        frames = stats.calls,
+                        fps = format_args!("{fps:.1}"),
+                        avg_ms = Millis(stats.mean()),
+                        min_ms = Millis(stats.min),
+                        max_ms = Millis(stats.max)
+                    );
+                } else {
+                    debug!(
+                        "scope timing";
+                        scope = stats.name,
+                        calls = stats.calls,
+                        avg_ms = Millis(stats.mean()),
+                        max_ms = Millis(stats.max),
+                        total_ms = Millis(stats.total)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Duration rendered as milliseconds with microsecond precision.
+    struct Millis(Duration);
+
+    impl std::fmt::Display for Millis {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:.3}", self.0.as_secs_f64() * 1000.0)
         }
     }
 
@@ -228,9 +271,12 @@ mod linux {
                     .with_detail(format!("window {id:?} reported no initial physical size"))
             })?;
             let scale = platform.scale_factor(id).unwrap_or(1.0);
-            eprintln!(
-                "spawn-engine: window {id:?} configured at {}x{} physical pixels (scale {scale})",
-                size.width, size.height
+            info!(
+                "window configured";
+                window = ?id,
+                width = size.width,
+                height = size.height,
+                scale = scale
             );
             Ok((window, size))
         }
@@ -241,7 +287,7 @@ mod linux {
             window: WindowId,
             mode: CursorGrabMode,
         ) -> Result<(), EngineError> {
-            eprintln!("spawn-engine: setting cursor grab on {window:?} to {mode:?}");
+            debug!("setting cursor grab"; window = ?window, mode = ?mode);
             platform.set_cursor_grab(window, mode).map_err(|err| {
                 let recoverable = err.kind() == PlatformErrorKind::CursorGrabFailed;
                 let engine_err = EngineError::new(EngineErrorKind::Platform)
@@ -284,15 +330,16 @@ mod linux {
                     .with_cause(&err)
             })?;
             let info = renderer.info();
-            eprintln!(
-                "spawn-engine: renderer {} ({:?}), Vulkan {}.{}.{}, driver {}, validation {}",
-                info.gpu_name,
-                info.gpu_kind,
-                info.api_version.0,
-                info.api_version.1,
-                info.api_version.2,
-                info.driver,
-                if info.validation_enabled { "on" } else { "off" }
+            info!(
+                "renderer initialized";
+                gpu = ?info.gpu_name,
+                kind = ?info.gpu_kind,
+                vulkan = format_args!(
+                    "{}.{}.{}",
+                    info.api_version.0, info.api_version.1, info.api_version.2
+                ),
+                driver = ?info.driver,
+                validation = info.validation_enabled
             );
             Ok(renderer)
         }
@@ -317,13 +364,14 @@ mod linux {
             instance_count: usize,
             stats: GpuAllocatorStats,
         ) {
-            eprintln!(
-                "spawn-engine: scene initialized: meshes={mesh_count} instances={instance_count} \
-                 blocks={} dedicated={} live_allocs={} live_bytes={}",
-                stats.block_count,
-                stats.dedicated_block_count,
-                stats.live_allocations,
-                stats.live_allocated_bytes,
+            info!(
+                "scene initialized";
+                meshes = mesh_count,
+                instances = instance_count,
+                blocks = stats.block_count,
+                dedicated = stats.dedicated_block_count,
+                live_allocs = stats.live_allocations,
+                live_bytes = stats.live_allocated_bytes
             );
         }
 
@@ -338,76 +386,78 @@ mod linux {
         }
 
         fn on_cursor_grab_unavailable(&mut self, error: &EngineError) {
-            eprintln!(
-                "spawn-engine: warning: cursor grab unavailable, continuing unlocked: {error}"
-            );
+            warn!("cursor grab unavailable, continuing unlocked"; error = error.code());
         }
 
         fn on_backlog_dropped(&mut self, dropped: Duration) {
-            eprintln!(
-                "spawn-engine: warning: dropped {:?} of simulation backlog (catch-up limit reached)",
-                dropped
+            warn!(
+                "dropped simulation backlog (catch-up limit reached)";
+                dropped = ?dropped
             );
         }
 
         fn on_validation_messages(&mut self, messages: &[ValidationMessage], dropped: u64) {
             for message in messages {
-                eprintln!(
-                    "spawn-engine: validation {:?}: {}",
-                    message.severity, message.text
-                );
+                warn!("validation {:?}: {}", message.severity, message.text);
             }
             if dropped > 0 {
-                eprintln!("spawn-engine: validation: {dropped} message(s) dropped");
+                warn!("validation messages dropped"; dropped = dropped);
             }
         }
 
         fn on_window_event(&mut self, window: WindowId, event: &WindowEvent) {
             match event {
                 WindowEvent::Resized(size) => {
-                    eprintln!(
-                        "spawn-engine: {window:?} resized to {}x{} physical pixels",
-                        size.width, size.height
+                    info!(
+                        "window resized";
+                        window = ?window,
+                        width = size.width,
+                        height = size.height
                     );
                 }
                 WindowEvent::Occluded(hidden) => {
-                    eprintln!("spawn-engine: {window:?} occluded={hidden}");
+                    info!("window occlusion changed"; window = ?window, occluded = hidden);
                 }
                 WindowEvent::Focused(focused) => {
-                    eprintln!("spawn-engine: {window:?} focused={focused}");
+                    info!("window focus changed"; window = ?window, focused = focused);
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor } => {
-                    eprintln!("spawn-engine: {window:?} scale_factor={scale_factor}");
+                    info!("window scale changed"; window = ?window, scale_factor = scale_factor);
                 }
                 WindowEvent::CursorGrabChanged(mode) => {
-                    eprintln!("spawn-engine: {window:?} cursor_grab={mode:?}");
+                    info!("cursor grab changed"; window = ?window, cursor_grab = ?mode);
                 }
                 WindowEvent::CloseRequested => {
-                    eprintln!("spawn-engine: {window:?} close requested");
+                    info!("window close requested"; window = ?window);
                 }
                 _ => {}
             }
         }
 
         fn on_frame_step(&mut self, state: PresentationState, elapsed: Duration) {
-            if elapsed.saturating_sub(self.last_report) >= Duration::from_secs(1) {
+            let interval = elapsed.saturating_sub(self.last_report);
+            if interval >= Duration::from_secs(1) {
                 if let Some(pose) = self.latest_pose {
-                    eprintln!(
-                        "spawn-engine: t={:>5.1}s state={state:?} grab={:?} pos=({:.2}, {:.2}, {:.2}) yaw={:.2} pitch={:.2}",
-                        elapsed.as_secs_f64(),
-                        self.latest_grab,
-                        pose.world_pos.x,
-                        pose.world_pos.y,
-                        pose.world_pos.z,
-                        pose.yaw_radians,
-                        pose.pitch_radians,
+                    info!(
+                        "status";
+                        t = format_args!("{:.1}s", elapsed.as_secs_f64()),
+                        state = ?state,
+                        grab = ?self.latest_grab,
+                        pos = format_args!(
+                            "({:.2}, {:.2}, {:.2})",
+                            pose.world_pos.x, pose.world_pos.y, pose.world_pos.z
+                        ),
+                        yaw = format_args!("{:.2}", pose.yaw_radians),
+                        pitch = format_args!("{:.2}", pose.pitch_radians)
                     );
                 } else {
-                    eprintln!(
-                        "spawn-engine: t={:>5.1}s state={state:?}",
-                        elapsed.as_secs_f64()
+                    info!(
+                        "status";
+                        t = format_args!("{:.1}s", elapsed.as_secs_f64()),
+                        state = ?state
                     );
                 }
+                self.report_frame_timing(interval);
                 self.last_report = elapsed;
             }
         }
@@ -417,35 +467,35 @@ mod linux {
             active_stats: GpuAllocatorStats,
             shutdown_stats: GpuAllocatorStats,
         ) {
-            eprintln!(
-                "spawn-engine: allocator: active_blocks={} active_live_allocs={} active_live_bytes={} \
-                 peak_block_bytes={} peak_allocated_bytes={} shutdown_blocks={} \
-                 shutdown_live_allocs={} shutdown_retired_allocs={}",
-                active_stats.block_count,
-                active_stats.live_allocations,
-                active_stats.live_allocated_bytes,
-                shutdown_stats.peak_block_bytes,
-                shutdown_stats.peak_allocated_bytes,
-                shutdown_stats.block_count,
-                shutdown_stats.live_allocations,
-                shutdown_stats.retired_allocations,
+            info!(
+                "allocator";
+                active_blocks = active_stats.block_count,
+                active_live_allocs = active_stats.live_allocations,
+                active_live_bytes = active_stats.live_allocated_bytes,
+                peak_block_bytes = shutdown_stats.peak_block_bytes,
+                peak_allocated_bytes = shutdown_stats.peak_allocated_bytes,
+                shutdown_blocks = shutdown_stats.block_count,
+                shutdown_live_allocs = shutdown_stats.live_allocations,
+                shutdown_retired_allocs = shutdown_stats.retired_allocations
             );
         }
     }
 
     pub(super) fn run(options: &RuntimeOptions) -> Result<SessionSummary, EngineError> {
+        spawn_profiler::set_max_level(options.log_level);
         let mut backend = LinuxBackend::new();
         let summary = run_session(options, &mut backend)?;
-        eprintln!(
-            "spawn-engine: exited cleanly ({:?}): ticks={} presented={} suspended={} skipped={} \
-             dropped_backlog={:?} validation_errors=0",
-            summary.exit_reason,
-            summary.ticks_executed,
-            summary.frames_presented,
-            summary.frames_suspended,
-            summary.frames_skipped,
-            summary.dropped_backlog
+        info!(
+            "exited cleanly";
+            reason = ?summary.exit_reason,
+            ticks = summary.ticks_executed,
+            presented = summary.frames_presented,
+            suspended = summary.frames_suspended,
+            skipped = summary.frames_skipped,
+            dropped_backlog = ?summary.dropped_backlog,
+            validation_errors = 0
         );
+        spawn_profiler::flush();
         Ok(summary)
     }
 }
