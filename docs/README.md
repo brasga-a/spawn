@@ -24,6 +24,10 @@
 | [First 3D delivery plan](first-3d/PLAN.md) | In what order (Phases 0–6) is Milestone 2 progressing? |
 | [Architecture decisions](adr/README.md) | Which choices are proposed or accepted? |
 | [Approved dependencies](DEPENDENCIES.md) | Which third-party crates may be added, where, and which are rejected? |
+| [Alpha 1 structural dependencies](architecture/ALPHA-1-STRUCTURAL-DEPENDENCIES.md) | Which crate dependencies are verified, planned or conditional? |
+| [Alpha 1 architectural findings](architecture/ALPHA-1-FINDINGS.md) | Where do the implementation, architecture documents and Alpha requirements diverge? |
+| [Alpha 1 development precedence](roadmap/ALPHA-1-DEVELOPMENT-PRECEDENCE.md) | Which capabilities unblock other work, and what can proceed in parallel? |
+| [Alpha 1 integration dependencies](roadmap/ALPHA-1-INTEGRATION-DEPENDENCIES.md) | How do the subsystem handoffs prove the external Rust game and both platform artifacts? |
 
 ## Documentation hierarchy
 
@@ -33,6 +37,7 @@
 - **docs/foundation:** specification and verification record of Spawn's first running slice (`EXISTS` on Linux/Wayland).
 - **docs/first-3d:** specification, design, invariants, and verification record of Milestone 2 (Phases 0–6 `EXISTS` on Linux/Wayland + Vulkan 1.3; Phase 6 / Gate G3 `SIGNED OFF BY OWNER (2026-11-18)`).
 - **docs/adr:** rationale and status of engineering decisions; proposed ADRs **do not authorize** implementation.
+- **docs/roadmap:** capability precedence and integration planning for Alpha 1.
 - **Rust code and Cargo manifests:** the actual implemented state. If documentation disagrees with code, flag and resolve the conflict, do not assume the document was implemented.
 
 ## Change policy
