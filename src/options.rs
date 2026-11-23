@@ -5,10 +5,12 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use spawn_core::FixedStepConfig;
 use spawn_platform::{CursorGrabMode, LogicalSize};
+use spawn_profiler::Level;
 use spawn_render::{ClearColor, MAX_COOKED_SHADER_BYTES, PresentModePreference, Validation};
 
 use crate::camera::FreeCameraConfig;
@@ -47,6 +49,9 @@ pub struct RuntimeOptions {
     pub auto_close_after: Option<Duration>,
     /// Optional initial cursor constraint for smoke runs (`SPAWN_SMOKE_GRAB`).
     pub smoke_cursor_grab: Option<CursorGrabMode>,
+    /// Least severe diagnostic level written by the native runtime
+    /// (`SPAWN_LOG`, default [`Level::Info`]; ADR-0009).
+    pub log_level: Level,
 }
 
 impl Default for RuntimeOptions {
@@ -63,29 +68,35 @@ impl Default for RuntimeOptions {
             camera: FreeCameraConfig::default(),
             auto_close_after: None,
             smoke_cursor_grab: None,
+            log_level: Level::Info,
         }
     }
 }
 
 impl RuntimeOptions {
     /// Reads and validates optional environment overrides
-    /// (`SPAWN_SMOKE_SECONDS`, `SPAWN_SMOKE_GRAB`, `SPAWN_SHADER_DIR`) onto
-    /// [`Self::default`].
+    /// (`SPAWN_SMOKE_SECONDS`, `SPAWN_SMOKE_GRAB`, `SPAWN_SHADER_DIR`,
+    /// `SPAWN_LOG`) onto [`Self::default`].
     ///
     /// # Errors
     ///
     /// Returns [`EngineErrorKind::InvalidOption`] (`ENGN-0001`) if any
     /// environment variable is non-UTF-8, empty, malformed, non-finite,
-    /// negative, or names an unknown cursor grab mode.
+    /// negative, or names an unknown cursor grab mode or log level.
     pub fn from_env() -> Result<Self, EngineError> {
         let smoke_seconds = read_optional_env("SPAWN_SMOKE_SECONDS")?;
         let smoke_grab = read_optional_env("SPAWN_SMOKE_GRAB")?;
         let shader_dir = read_optional_env("SPAWN_SHADER_DIR")?;
-        Self::from_env_values_with_shader_dir(
+        let log_level = read_optional_env("SPAWN_LOG")?;
+        let mut options = Self::from_env_values_with_shader_dir(
             smoke_seconds.as_deref(),
             smoke_grab.as_deref(),
             shader_dir.as_deref(),
-        )
+        )?;
+        if let Some(raw) = log_level {
+            options.log_level = parse_log_level(&raw)?;
+        }
+        Ok(options)
     }
 
     /// Validates raw string values for `SPAWN_SMOKE_SECONDS` and
@@ -247,6 +258,17 @@ fn parse_smoke_grab(raw: &str) -> Result<CursorGrabMode, EngineError> {
     }
 }
 
+/// Parses `SPAWN_LOG` (`error`, `warn`, `info`, `debug` or `trace`, any case).
+pub(crate) fn parse_log_level(raw: &str) -> Result<Level, EngineError> {
+    Level::from_str(raw).map_err(|err| {
+        EngineError::new(EngineErrorKind::InvalidOption)
+            .with_detail(format!(
+                "SPAWN_LOG={raw:?} is invalid; expected `error`, `warn`, `info`, `debug`, or `trace`"
+            ))
+            .with_cause(&err)
+    })
+}
+
 fn parse_shader_dir(raw: &str) -> Result<PathBuf, EngineError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.contains('\0') {
@@ -259,6 +281,20 @@ fn parse_shader_dir(raw: &str) -> Result<PathBuf, EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_spawn_log_levels_and_rejects_unknown_names() {
+        assert_eq!(RuntimeOptions::default().log_level, Level::Info);
+        assert_eq!(parse_log_level("debug").unwrap(), Level::Debug);
+        assert_eq!(parse_log_level(" WARN ").unwrap(), Level::Warn);
+
+        let err = parse_log_level("verbose").unwrap_err();
+        assert_eq!(err.kind(), EngineErrorKind::InvalidOption);
+        assert_eq!(err.code(), "ENGN-0001");
+        let report = err.to_string();
+        assert!(report.contains("SPAWN_LOG=\"verbose\""), "{report}");
+        assert!(report.contains("PROF-0002"), "{report}");
+    }
 
     #[test]
     fn parses_valid_smoke_and_shader_dir_options() {

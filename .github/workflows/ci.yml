@@ -30,6 +30,10 @@ jobs:
       - run: cargo clippy -p spawn-render --features vulkan --all-targets -- -D warnings
       - run: cargo test -p spawn-render --features vulkan
       - run: cargo doc -p spawn-render --features vulkan --no-deps
+      # spawn-profiler without `timing` (disabled no-op mode); the workspace
+      # run above enables it through the root `profiling` feature.
+      - run: cargo clippy -p spawn-profiler --all-targets -- -D warnings
+      - run: cargo test -p spawn-profiler
 
   windows:
     name: Windows (check, test)

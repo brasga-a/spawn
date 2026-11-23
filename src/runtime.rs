@@ -32,6 +32,23 @@ use crate::error::{EngineError, EngineErrorKind, SHADER_COOK_HINT};
 use crate::options::{RuntimeOptions, validate_shader_dir_path};
 use crate::scene::{MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralScene};
 
+/// Stable timing-scope names of one composition-loop iteration
+/// (`spawn-profiler`, ADR-0009). Times are inclusive; `frame` contains the
+/// others.
+pub mod frame_scopes {
+    /// One whole loop iteration (events, simulation, presentation).
+    pub const FRAME: &str = "frame";
+    /// Pumping and dispatching platform events.
+    pub const EVENTS: &str = "frame.events";
+    /// Advancing the fixed-step clock and running every due tick.
+    pub const SIMULATE: &str = "frame.simulate";
+    /// Sampling the interpolated camera and building the draw list.
+    pub const EXTRACT: &str = "frame.extract";
+    /// Recording, submitting and presenting the frame (includes swapchain
+    /// image acquisition, so it absorbs vsync waits under `Fifo`).
+    pub const RENDER: &str = "frame.render";
+}
+
 /// Bounded event-wait timeout while presentation is suspended or occluded so
 /// the loop never busy-spins while remaining responsive to wakeup and close.
 const IDLE_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -801,6 +818,8 @@ fn drive_loop<B: RuntimeBackend>(
     let mut validation_messages = Vec::new();
 
     loop {
+        spawn_profiler::scope!(frame_scopes::FRAME);
+        let events_scope = spawn_profiler::ScopeTimer::start(frame_scopes::EVENTS);
         events.clear();
         let wait_timeout = (idle || occluded).then_some(IDLE_WAIT_TIMEOUT);
         backend.pump_events(platform, wait_timeout, &mut events)?;
@@ -853,6 +872,9 @@ fn drive_loop<B: RuntimeBackend>(
             }
         }
 
+        drop(events_scope);
+
+        let simulate_scope = spawn_profiler::ScopeTimer::start(frame_scopes::SIMULATE);
         let elapsed = backend.read_elapsed();
         total_elapsed = total_elapsed.saturating_add(elapsed);
         let update = clock.advance(elapsed).map_err(|err| {
@@ -902,6 +924,8 @@ fn drive_loop<B: RuntimeBackend>(
             }
         }
 
+        drop(simulate_scope);
+
         if let Some(reason) = exit_reason {
             summary.exit_reason = reason;
             summary.final_cursor_grab = cursor_grab;
@@ -909,10 +933,13 @@ fn drive_loop<B: RuntimeBackend>(
         }
 
         if !occluded {
+            let extract_scope = spawn_profiler::ScopeTimer::start(frame_scopes::EXTRACT);
             let alpha = interpolation_alpha(clock);
             let presentation = camera.sample_presentation(alpha, last_valid_aspect)?;
             scene.extract_draws(mesh_handles, &presentation, &mut draws)?;
+            drop(extract_scope);
 
+            spawn_profiler::scope!(frame_scopes::RENDER);
             match renderer.render_meshes(
                 pipeline,
                 options.clear_color,

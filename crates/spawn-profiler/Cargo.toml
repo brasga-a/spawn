@@ -9,3 +9,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+
+[features]
+# Timing scopes (`scope!`, `ScopeTimer`). Off by default: without it timers are
+# empty types that read no clock, so consumers do not pay for instrumentation.
+timing = []

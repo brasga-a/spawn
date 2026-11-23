@@ -10,8 +10,10 @@
 //! swapchain recovery) without introducing upward or lateral dependencies
 //! between engine crates (`SPN-INV-001`..`SPN-INV-006`).
 //!
-//! Diagnostics are written to `stderr` via `std` only until `spawn-profiler`
-//! provides the structured logging facade (ADR-0009).
+//! Runtime diagnostics go through the `spawn-profiler` logging facade, and the
+//! composition loop is instrumented with `spawn-profiler` timing scopes
+//! ([`frame_scopes`]; ADR-0009). Fatal error reports are still printed whole by
+//! `main`.
 
 #![forbid(unsafe_code)]
 
@@ -30,8 +32,8 @@ pub use error::{EngineError, EngineErrorKind, SHADER_COOK_HINT};
 pub use native::run_native;
 pub use options::{DEFAULT_SHADER_DIR, RuntimeOptions};
 pub use runtime::{
-    ExitReason, RenderSurface, RuntimeBackend, SessionSummary, WindowSurface, run_session,
-    synthesize_minimal_mesh_3d_shader,
+    ExitReason, RenderSurface, RuntimeBackend, SessionSummary, WindowSurface, frame_scopes,
+    run_session, synthesize_minimal_mesh_3d_shader,
 };
 pub use scene::{
     MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralMesh, ProceduralScene, SceneInstance,
