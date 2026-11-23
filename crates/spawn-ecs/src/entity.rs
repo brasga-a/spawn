@@ -1,7 +1,7 @@
 //! Generational entity identifiers and the entity allocator (ADR-0011 §2).
 
-use std::cell::Cell;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{EcsError, EcsErrorKind};
 use crate::storage::ArchetypeId;
@@ -85,13 +85,14 @@ struct EntityMeta {
 /// reused, so a stale `Entity` can never alias a later one.
 ///
 /// Reservation (`reserve`) works through `&self` so systems can spawn through
-/// command buffers while the world is shared; reserved entities always take
+/// command buffers while the world is shared (also across threads: the
+/// counter is atomic); reserved entities always take
 /// fresh indices and become live at the next [`Entities::take_reserved`].
 #[derive(Debug)]
 pub(crate) struct Entities {
     meta: Vec<EntityMeta>,
     free: Vec<u32>,
-    reserved: Cell<u32>,
+    reserved: AtomicU32,
     alive: usize,
     limit: usize,
 }
@@ -104,7 +105,7 @@ impl Entities {
         Self {
             meta: Vec::new(),
             free: Vec::new(),
-            reserved: Cell::new(0),
+            reserved: AtomicU32::new(0),
             alive: 0,
             limit: MAX_SLOTS,
         }
@@ -141,8 +142,8 @@ impl Entities {
     }
 
     #[track_caller]
-    fn check_capacity(&self) -> Result<(), EcsError> {
-        let pending = self.alive + self.reserved.get() as usize;
+    fn check_capacity(&self, reserved: u32) -> Result<(), EcsError> {
+        let pending = self.alive + reserved as usize;
         if pending >= self.limit {
             return Err(EcsError::new(EcsErrorKind::EntityLimit)
                 .with_detail(format!("limit = {}", self.limit)));
@@ -154,26 +155,36 @@ impl Entities {
     /// [`Entities::take_reserved`].
     #[track_caller]
     pub(crate) fn reserve(&self) -> Result<Entity, EcsError> {
-        self.check_capacity()?;
-        let reserved = self.reserved.get();
-        let index = self.meta.len() + reserved as usize;
-        let index = u32::try_from(index).map_err(|_| {
-            EcsError::new(EcsErrorKind::EntityLimit)
-                .with_detail("32-bit entity index space exhausted")
-        })?;
-        self.reserved.set(reserved.saturating_add(1));
-        Ok(Entity::new(index, 0))
+        let mut reserved = self.reserved.load(Ordering::Relaxed);
+        loop {
+            self.check_capacity(reserved)?;
+            let Ok(index) = u32::try_from(self.meta.len() + reserved as usize) else {
+                return Err(EcsError::new(EcsErrorKind::EntityLimit)
+                    .with_detail("32-bit entity index space exhausted"));
+            };
+            // Claim slot `reserved` only if no other thread claimed it first;
+            // the counter is the only shared state, so `Relaxed` suffices.
+            match self.reserved.compare_exchange_weak(
+                reserved,
+                reserved.saturating_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Entity::new(index, 0)),
+                Err(current) => reserved = current,
+            }
+        }
     }
 
     /// Number of reserved entities not yet made live.
     pub(crate) fn reserved_count(&self) -> u32 {
-        self.reserved.get()
+        self.reserved.load(Ordering::Relaxed)
     }
 
     /// Makes every reserved entity live, calling `place` to put each into
     /// storage. Reserved entities take consecutive indices from `meta.len()`.
     pub(crate) fn take_reserved(&mut self, mut place: impl FnMut(Entity) -> EntityLocation) {
-        let count = self.reserved.replace(0);
+        let count = std::mem::take(self.reserved.get_mut());
         for _ in 0..count {
             // `reserve` proved every reserved index fits in `u32`.
             let Ok(index) = u32::try_from(self.meta.len()) else {
@@ -193,7 +204,8 @@ impl Entities {
     /// fresh indices never collide with reserved ones.
     #[track_caller]
     pub(crate) fn alloc(&mut self, location: EntityLocation) -> Result<Entity, EcsError> {
-        self.check_capacity()?;
+        let reserved = *self.reserved.get_mut();
+        self.check_capacity(reserved)?;
         if let Some(index) = self.free.pop() {
             let meta = self.meta.get_mut(index as usize).ok_or_else(|| {
                 EcsError::new(EcsErrorKind::Internal).with_detail("free slot out of range")

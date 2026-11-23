@@ -7,7 +7,7 @@ use crate::entity::Entity;
 use crate::error::{EcsError, EcsErrorKind};
 use crate::world::World;
 
-type CommandFn = Box<dyn FnOnce(&mut World) -> Result<(), EcsError>>;
+type CommandFn = Box<dyn FnOnce(&mut World) -> Result<(), EcsError> + Send + Sync>;
 
 /// Buffer of structural changes (spawn, despawn, insert, remove) recorded
 /// while the world is shared and applied later, in recording order, by

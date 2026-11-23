@@ -3,14 +3,15 @@
 //!
 //! Written in safe Rust: columns are `Vec<T>` behind `dyn AnyColumn` and are
 //! recovered by `Any` downcasting once per archetype per query, never per
-//! entity. Each column sits in a `RefCell`, so conflicting borrows are
-//! detected at run time and reported as [`EcsErrorKind::BorrowConflict`]
-//! instead of aliasing.
+//! entity. Each column sits in a [`Locked`] (non-blocking `RwLock`), so
+//! conflicting borrows are detected at run time and reported as
+//! [`EcsErrorKind::BorrowConflict`] instead of aliasing, and the world is
+//! `Send + Sync`.
 
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use crate::component::{ComponentId, Components, StorageType};
 use crate::entity::Entity;
@@ -69,49 +70,155 @@ impl<T> Column<T> {
     }
 }
 
-/// Type-erased operations on a [`Column`].
-pub(crate) trait AnyColumn: Any {
-    /// Removes `row` by swapping in the last row; drops the value.
-    fn swap_remove_drop(&mut self, row: usize) -> bool;
-    /// Moves `row` to the end of `dst` (same component type) by swap-remove.
-    fn swap_remove_into(&mut self, row: usize, dst: &mut dyn AnyColumn) -> bool;
+/// Why a lock could not be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockFailure {
+    /// Borrowed incompatibly right now.
+    Busy,
+    /// A panic happened while the storage was mutably borrowed.
+    Poisoned,
 }
 
-impl<T: 'static> AnyColumn for Column<T> {
-    fn swap_remove_drop(&mut self, row: usize) -> bool {
-        if row >= self.data.len() || row >= self.ticks.len() {
-            return false;
-        }
-        self.data.swap_remove(row);
-        self.ticks.swap_remove(row);
-        true
-    }
-
-    fn swap_remove_into(&mut self, row: usize, dst: &mut dyn AnyColumn) -> bool {
-        if row >= self.data.len() || row >= self.ticks.len() {
-            return false;
-        }
-        let dst: &mut dyn Any = dst;
-        let Some(dst) = dst.downcast_mut::<Self>() else {
-            return false;
+impl LockFailure {
+    #[track_caller]
+    pub(crate) fn into_error<T>(self) -> EcsError {
+        let kind = match self {
+            Self::Busy => EcsErrorKind::BorrowConflict,
+            Self::Poisoned => EcsErrorKind::Poisoned,
         };
-        let value = self.data.swap_remove(row);
-        let ticks = self.ticks.swap_remove(row);
-        dst.push(value, ticks);
-        true
+        EcsError::new(kind).with_detail(format!("`{}`", std::any::type_name::<T>()))
     }
 }
 
-pub(crate) fn downcast_column<T: 'static>(column: &dyn AnyColumn) -> Option<&Column<T>> {
-    let column: &dyn Any = column;
-    column.downcast_ref::<Column<T>>()
+/// Storage behind a non-blocking reader-writer lock.
+///
+/// Only `try_read` / `try_write` are used: a borrow never waits, so a
+/// conflict is reported at once (`ECS-0004`) instead of waiting, while
+/// the world stays `Send + Sync`. Exclusive `&mut` access needs no lock.
+pub(crate) struct Locked<S>(RwLock<S>);
+
+impl<S> Locked<S> {
+    pub(crate) const fn new(storage: S) -> Self {
+        Self(RwLock::new(storage))
+    }
+
+    pub(crate) fn read(&self) -> Result<RwLockReadGuard<'_, S>, LockFailure> {
+        match self.0.try_read() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(LockFailure::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(LockFailure::Poisoned),
+        }
+    }
+
+    pub(crate) fn write(&self) -> Result<RwLockWriteGuard<'_, S>, LockFailure> {
+        match self.0.try_write() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(LockFailure::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(LockFailure::Poisoned),
+        }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Result<&mut S, LockFailure> {
+        self.0.get_mut().map_err(|_| LockFailure::Poisoned)
+    }
+
+    /// The storage, ignoring poisoning (no borrow can be live).
+    pub(crate) fn into_inner(self) -> S {
+        self.0
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
-pub(crate) fn downcast_column_mut<T: 'static>(
+/// Why a type-erased storage operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StorageFault {
+    OutOfRange,
+    TypeMismatch,
+    Poisoned,
+}
+
+impl StorageFault {
+    #[track_caller]
+    pub(crate) fn into_error(self, operation: &str) -> EcsError {
+        match self {
+            Self::Poisoned => {
+                EcsError::new(EcsErrorKind::Poisoned).with_detail(operation.to_owned())
+            }
+            Self::OutOfRange => EcsError::new(EcsErrorKind::Internal)
+                .with_detail(format!("{operation}: row out of range")),
+            Self::TypeMismatch => EcsError::new(EcsErrorKind::Internal)
+                .with_detail(format!("{operation}: column type mismatch")),
+        }
+    }
+}
+
+impl From<LockFailure> for StorageFault {
+    fn from(_: LockFailure) -> Self {
+        // Exclusive access can only fail through poisoning.
+        Self::Poisoned
+    }
+}
+
+/// Type-erased operations on a locked [`Column`].
+pub(crate) trait AnyColumn: Any + Send + Sync {
+    /// Whether a panic poisoned the column during a mutable borrow.
+    fn is_poisoned(&self) -> bool;
+    /// Removes `row` by swapping in the last row; drops the value.
+    fn swap_remove_drop(&mut self, row: usize) -> Result<(), StorageFault>;
+    /// Moves `row` to the end of `dst` (same component type) by swap-remove.
+    fn swap_remove_into(&mut self, row: usize, dst: &mut dyn AnyColumn)
+    -> Result<(), StorageFault>;
+}
+
+impl<T: Send + Sync + 'static> AnyColumn for Locked<Column<T>> {
+    fn is_poisoned(&self) -> bool {
+        Locked::is_poisoned(self)
+    }
+
+    fn swap_remove_drop(&mut self, row: usize) -> Result<(), StorageFault> {
+        let column = self.get_mut()?;
+        if row >= column.data.len() || row >= column.ticks.len() {
+            return Err(StorageFault::OutOfRange);
+        }
+        column.data.swap_remove(row);
+        column.ticks.swap_remove(row);
+        Ok(())
+    }
+
+    fn swap_remove_into(
+        &mut self,
+        row: usize,
+        dst: &mut dyn AnyColumn,
+    ) -> Result<(), StorageFault> {
+        let dst = column_lock_mut::<T>(dst)
+            .ok_or(StorageFault::TypeMismatch)?
+            .get_mut()?;
+        let column = self.get_mut()?;
+        if row >= column.data.len() || row >= column.ticks.len() {
+            return Err(StorageFault::OutOfRange);
+        }
+        let value = column.data.swap_remove(row);
+        let ticks = column.ticks.swap_remove(row);
+        dst.push(value, ticks);
+        Ok(())
+    }
+}
+
+pub(crate) fn column_lock<T: 'static>(column: &dyn AnyColumn) -> Option<&Locked<Column<T>>> {
+    let column: &dyn Any = column;
+    column.downcast_ref::<Locked<Column<T>>>()
+}
+
+pub(crate) fn column_lock_mut<T: 'static>(
     column: &mut dyn AnyColumn,
-) -> Option<&mut Column<T>> {
+) -> Option<&mut Locked<Column<T>>> {
     let column: &mut dyn Any = column;
-    column.downcast_mut::<Column<T>>()
+    column.downcast_mut::<Locked<Column<T>>>()
 }
 
 /// Index of an archetype in its world, in creation order.
@@ -135,7 +242,7 @@ pub struct Archetype {
     /// Sorted table component ids.
     pub(crate) components: Vec<ComponentId>,
     /// One column per entry of `components`, same order.
-    pub(crate) columns: Vec<RefCell<Box<dyn AnyColumn>>>,
+    pub(crate) columns: Vec<Box<dyn AnyColumn>>,
     /// Entity stored in each row.
     pub(crate) entities: Vec<Entity>,
 }
@@ -169,14 +276,14 @@ impl Archetype {
         self.components.binary_search(&id).is_ok()
     }
 
-    pub(crate) fn column(&self, id: ComponentId) -> Option<&RefCell<Box<dyn AnyColumn>>> {
+    pub(crate) fn column(&self, id: ComponentId) -> Option<&dyn AnyColumn> {
         let index = self.components.binary_search(&id).ok()?;
-        self.columns.get(index)
+        self.columns.get(index).map(Box::as_ref)
     }
 
-    pub(crate) fn column_mut(&mut self, id: ComponentId) -> Option<&mut Box<dyn AnyColumn>> {
+    pub(crate) fn column_mut(&mut self, id: ComponentId) -> Option<&mut dyn AnyColumn> {
         let index = self.components.binary_search(&id).ok()?;
-        self.columns.get_mut(index).map(RefCell::get_mut)
+        self.columns.get_mut(index).map(Box::as_mut)
     }
 
     /// Removes `row` from the entity list by swap-remove. Returns the entity
@@ -269,7 +376,7 @@ impl Archetypes {
                     EcsError::new(EcsErrorKind::Internal)
                         .with_detail("archetype built from an unknown or sparse component")
                 })?;
-            columns.push(RefCell::new((info.new_column)()));
+            columns.push((info.new_column)());
         }
         let id = ArchetypeId(u32::try_from(self.list.len()).map_err(|_| {
             EcsError::new(EcsErrorKind::Internal).with_detail("archetype count exceeds u32")
@@ -376,32 +483,34 @@ impl<T> SparseSet<T> {
     }
 }
 
-/// Type-erased operations on a [`SparseSet`].
-pub(crate) trait AnySparseSet: Any {
-    fn contains(&self, entity: Entity) -> bool;
-    fn remove_drop(&mut self, entity: Entity) -> bool;
+/// Type-erased operations on a locked [`SparseSet`].
+pub(crate) trait AnySparseSet: Any + Send + Sync {
+    /// Whether a panic poisoned the set during a mutable borrow.
+    fn is_poisoned(&self) -> bool;
+    /// Removes `entity`'s value if present; returns whether it was present.
+    fn remove_drop(&mut self, entity: Entity) -> Result<bool, StorageFault>;
 }
 
-impl<T: 'static> AnySparseSet for SparseSet<T> {
-    fn contains(&self, entity: Entity) -> bool {
-        self.dense_index(entity).is_some()
+impl<T: Send + Sync + 'static> AnySparseSet for Locked<SparseSet<T>> {
+    fn is_poisoned(&self) -> bool {
+        Locked::is_poisoned(self)
     }
 
-    fn remove_drop(&mut self, entity: Entity) -> bool {
-        self.remove(entity).is_some()
+    fn remove_drop(&mut self, entity: Entity) -> Result<bool, StorageFault> {
+        Ok(self.get_mut()?.remove(entity).is_some())
     }
 }
 
-pub(crate) fn downcast_sparse<T: 'static>(set: &dyn AnySparseSet) -> Option<&SparseSet<T>> {
+pub(crate) fn sparse_lock<T: 'static>(set: &dyn AnySparseSet) -> Option<&Locked<SparseSet<T>>> {
     let set: &dyn Any = set;
-    set.downcast_ref::<SparseSet<T>>()
+    set.downcast_ref::<Locked<SparseSet<T>>>()
 }
 
-pub(crate) fn downcast_sparse_mut<T: 'static>(
+pub(crate) fn sparse_lock_mut<T: 'static>(
     set: &mut dyn AnySparseSet,
-) -> Option<&mut SparseSet<T>> {
+) -> Option<&mut Locked<SparseSet<T>>> {
     let set: &mut dyn Any = set;
-    set.downcast_mut::<SparseSet<T>>()
+    set.downcast_mut::<Locked<SparseSet<T>>>()
 }
 
 #[cfg(test)]
@@ -438,18 +547,34 @@ mod tests {
 
     #[test]
     fn column_move_between_tables_keeps_ticks() {
-        let mut from = Column::<u8>::new();
-        from.push(1, ComponentTicks::new(3));
-        from.push(2, ComponentTicks::new(4));
-        let mut to: Box<dyn AnyColumn> = Box::new(Column::<u8>::new());
-        assert!(from.swap_remove_into(0, to.as_mut()));
-        assert_eq!(from.data, vec![2]);
-        let to = downcast_column::<u8>(to.as_ref()).unwrap();
+        let mut column = Column::<u8>::new();
+        column.push(1, ComponentTicks::new(3));
+        column.push(2, ComponentTicks::new(4));
+        let mut from = Locked::new(column);
+        let mut to: Box<dyn AnyColumn> = Box::new(Locked::new(Column::<u8>::new()));
+        from.swap_remove_into(0, to.as_mut()).unwrap();
+        assert_eq!(from.read().unwrap().data, vec![2]);
+        let to = column_lock::<u8>(to.as_ref()).unwrap().read().unwrap();
         assert_eq!(to.data, vec![1]);
         assert_eq!(to.ticks, vec![ComponentTicks::new(3)]);
-        assert!(!from.swap_remove_drop(5));
+        assert_eq!(from.swap_remove_drop(5), Err(StorageFault::OutOfRange));
 
-        let mut wrong: Box<dyn AnyColumn> = Box::new(Column::<u16>::new());
-        assert!(!from.swap_remove_into(0, wrong.as_mut()));
+        let mut wrong: Box<dyn AnyColumn> = Box::new(Locked::new(Column::<u16>::new()));
+        assert_eq!(
+            from.swap_remove_into(0, wrong.as_mut()),
+            Err(StorageFault::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn locked_borrows_never_block() {
+        let lock = Locked::new(Column::<u8>::new());
+        let reader = lock.read().unwrap();
+        assert!(lock.read().is_ok());
+        assert_eq!(lock.write().err(), Some(LockFailure::Busy));
+        drop(reader);
+        let writer = lock.write().unwrap();
+        assert_eq!(lock.read().err(), Some(LockFailure::Busy));
+        drop(writer);
     }
 }

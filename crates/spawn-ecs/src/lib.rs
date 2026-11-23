@@ -16,6 +16,11 @@
 //!   conflict graph of a future parallel executor. Execution is
 //!   single-threaded until `spawn-jobs` (ADR-0012) exists.
 //!
+//! - [`World`] is `Send + Sync`: storage sits behind non-blocking `RwLock`s,
+//!   so a conflicting borrow fails at once with
+//!   [`EcsErrorKind::BorrowConflict`] and a panic during a mutable borrow
+//!   poisons only that storage ([`EcsErrorKind::Poisoned`]).
+//!
 //! The crate is written in safe Rust; `spawn-ecs` defines no component
 //! (ADR-0011 §10).
 //!
@@ -48,6 +53,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod borrow;
 mod bundle;
 mod commands;
 mod component;
@@ -59,6 +65,7 @@ mod storage;
 mod world;
 
 pub use access::{Access, AccessKey, AccessKind, AccessMode};
+pub use borrow::{ComponentRef, Res, ResMut};
 pub use bundle::{Bundle, BundleRegistrar, BundleWriter};
 pub use commands::Commands;
 pub use component::{Component, ComponentId, StorageType};

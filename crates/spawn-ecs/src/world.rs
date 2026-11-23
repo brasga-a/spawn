@@ -1,20 +1,20 @@
 //! The world: entities, component storage and resources (ADR-0011).
 
 use std::any::{Any, TypeId, type_name};
-use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::Location;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::borrow::{ComponentRef, Res, ResMut};
 use crate::bundle::{Bundle, BundleRegistrar, BundleWriter};
 use crate::component::{Component, ComponentId, Components, StorageType};
 use crate::entity::{Entities, Entity, EntityLocation};
 use crate::error::{EcsError, EcsErrorKind};
 use crate::query::{Query, QueryData, QueryFilter};
 use crate::storage::{
-    AnySparseSet, ArchetypeId, Archetypes, downcast_column, downcast_column_mut, downcast_sparse,
-    downcast_sparse_mut,
+    AnySparseSet, Archetype, ArchetypeId, Archetypes, Column, Locked, SparseSet, column_lock,
+    column_lock_mut, sparse_lock, sparse_lock_mut,
 };
 
 /// Singleton data stored in a [`World`] (time, input samples, settings).
@@ -23,19 +23,25 @@ use crate::storage::{
 /// access just like component access (ADR-0011 §9).
 pub trait Resource: Send + Sync + 'static {}
 
-type SparseSlot = Option<RefCell<Box<dyn AnySparseSet>>>;
-type ResourceCell = RefCell<Box<dyn Any + Send + Sync>>;
+type SparseSlot = Option<Box<dyn AnySparseSet>>;
+/// Holds a `Locked<R>` for the resource type `R` it is keyed by.
+type ResourceCell = Box<dyn Any + Send + Sync>;
 
 static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Entities, their components and the world's resources.
 ///
 /// Structural changes (spawn, despawn, insert, remove) need `&mut World`.
-/// Queries and resource borrows work through `&World`: every column is
-/// borrow-checked at run time, once per archetype per query, so overlapping
-/// conflicting borrows fail with [`EcsErrorKind::BorrowConflict`] instead of
-/// aliasing. Systems run with `&World` and defer structural changes to
-/// [`crate::Commands`].
+/// Queries and resource borrows work through `&World`: every column, sparse
+/// set and resource sits behind a non-blocking `RwLock`, taken once per
+/// archetype per query, so overlapping conflicting borrows fail with
+/// [`EcsErrorKind::BorrowConflict`] instead of aliasing or waiting. Systems
+/// run with `&World` and defer structural changes to [`crate::Commands`].
+///
+/// `World` is `Send + Sync`: it can move to another thread, and `&World` can
+/// be shared between threads. A panic while a value is mutably borrowed
+/// poisons that storage; later borrows of it fail with
+/// [`EcsErrorKind::Poisoned`].
 ///
 /// Iteration order is deterministic: archetypes in creation order, rows in
 /// insertion order (a despawn or move swaps the last row into the gap).
@@ -156,6 +162,7 @@ impl World {
         let ids = self.bundle_ids::<B>()?;
         let table = self.table_ids(&ids, &[]);
         let archetype_id = self.archetypes.get_or_create(table, &self.components)?;
+        self.ensure_unpoisoned(&[archetype_id], Some(&ids))?;
         let archetype = self.archetypes.require_mut(archetype_id)?;
         let row = archetype.entities.len();
         let entity = self.entities.alloc(EntityLocation {
@@ -176,19 +183,19 @@ impl World {
     pub fn despawn(&mut self, entity: Entity) -> Result<(), EcsError> {
         self.flush_reserved()?;
         let location = self.entities.require(entity)?;
+        self.ensure_unpoisoned(&[location.archetype], None)?;
         let archetype = self.archetypes.require_mut(location.archetype)?;
         for column in &mut archetype.columns {
-            if !column.get_mut().swap_remove_drop(location.row) {
-                return Err(
-                    EcsError::new(EcsErrorKind::Internal).with_detail("despawn row out of range")
-                );
-            }
+            column
+                .swap_remove_drop(location.row)
+                .map_err(|fault| fault.into_error("despawn"))?;
         }
         if let Some(moved) = archetype.swap_remove_entity(location.row)? {
             self.entities.set_location(moved, location);
         }
         for set in self.sparse_sets.iter_mut().flatten() {
-            set.get_mut().remove_drop(entity);
+            set.remove_drop(entity)
+                .map_err(|fault| fault.into_error("despawn"))?;
         }
         self.entities.free(entity);
         Ok(())
@@ -208,10 +215,11 @@ impl World {
         let ids = self.bundle_ids::<B>()?;
         let current = self.archetype_components(location.archetype)?;
         let target = self.table_ids(&ids, &current);
-        let row = if target.len() == current.len() {
+        let target_id = self.archetypes.get_or_create(target, &self.components)?;
+        self.ensure_unpoisoned(&[location.archetype, target_id], Some(&ids))?;
+        let row = if target_id == location.archetype {
             location.row
         } else {
-            let target_id = self.archetypes.get_or_create(target, &self.components)?;
             self.move_entity(entity, location, target_id)?
         };
         let archetype = self.entities.require(entity)?.archetype;
@@ -235,13 +243,15 @@ impl World {
             .copied()
             .filter(|id| !ids.contains(id))
             .collect();
-        if target.len() != current.len() {
-            let target_id = self.archetypes.get_or_create(target, &self.components)?;
+        let target_id = self.archetypes.get_or_create(target, &self.components)?;
+        self.ensure_unpoisoned(&[location.archetype, target_id], Some(&ids))?;
+        if target_id != location.archetype {
             self.move_entity(entity, location, target_id)?;
         }
         for id in ids {
             if let Some(Some(set)) = self.sparse_sets.get_mut(id.index()) {
-                set.get_mut().remove_drop(entity);
+                set.remove_drop(entity)
+                    .map_err(|fault| fault.into_error("remove"))?;
             }
         }
         Ok(())
@@ -255,38 +265,37 @@ impl World {
     /// [`EcsErrorKind::BorrowConflict`] if `T` is mutably borrowed by a live
     /// query.
     #[track_caller]
-    pub fn get<T: Component>(&self, entity: Entity) -> Result<Ref<'_, T>, EcsError> {
+    pub fn get<T: Component>(&self, entity: Entity) -> Result<ComponentRef<'_, T>, EcsError> {
         let caller = Location::caller();
         self.get_at::<T>(entity).map_err(|error| error.at(caller))
     }
 
-    fn get_at<T: Component>(&self, entity: Entity) -> Result<Ref<'_, T>, EcsError> {
+    fn get_at<T: Component>(&self, entity: Entity) -> Result<ComponentRef<'_, T>, EcsError> {
         let location = self.entities.require(entity)?;
         let missing = || missing_component::<T>(entity);
         let id = self.components.id_of::<T>().ok_or_else(missing)?;
         match T::STORAGE {
             StorageType::Table => {
-                let cell = self
+                let archetype = self
                     .archetypes
                     .get(location.archetype)
-                    .and_then(|archetype| archetype.column(id))
                     .ok_or_else(missing)?;
-                let guard = cell.try_borrow().map_err(|_| borrow_conflict::<T>())?;
-                Ref::filter_map(guard, |column| {
-                    downcast_column::<T>(column.as_ref())
-                        .and_then(|column| column.data.get(location.row))
-                })
-                .map_err(|_| internal::<T>("table column mismatch"))
+                if !archetype.contains(id) {
+                    return Err(missing());
+                }
+                let column = table_lock::<T>(archetype, id)?
+                    .read()
+                    .map_err(|failure| failure.into_error::<T>())?;
+                ComponentRef::table(column, location.row)
+                    .ok_or_else(|| internal::<T>("table row out of range"))
             }
             StorageType::SparseSet => {
-                let guard = self
-                    .sparse_set(id)?
-                    .try_borrow()
-                    .map_err(|_| borrow_conflict::<T>())?;
-                Ref::filter_map(guard, |set| {
-                    downcast_sparse::<T>(set.as_ref()).and_then(|set| set.get(entity))
-                })
-                .map_err(|_| missing())
+                let set = self
+                    .sparse_lock::<T>(id)?
+                    .read()
+                    .map_err(|failure| failure.into_error::<T>())?;
+                let dense = set.dense_index(entity).ok_or_else(missing)?;
+                ComponentRef::sparse(set, dense).ok_or_else(missing)
             }
         }
     }
@@ -314,8 +323,11 @@ impl World {
                     .archetypes
                     .get_mut(location.archetype)
                     .and_then(|archetype| archetype.column_mut(id))
-                    .and_then(|column| downcast_column_mut::<T>(column.as_mut()))
                     .ok_or_else(missing)?;
+                let column = column_lock_mut::<T>(column)
+                    .ok_or_else(|| internal::<T>("table column mismatch"))?
+                    .get_mut()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 match (
                     column.data.get_mut(location.row),
                     column.ticks.get_mut(location.row),
@@ -328,8 +340,11 @@ impl World {
                 .sparse_sets
                 .get_mut(id.index())
                 .and_then(Option::as_mut)
-                .and_then(|set| downcast_sparse_mut::<T>(set.get_mut().as_mut()))
-                .and_then(|set| set.get_mut(entity))
+                .and_then(|set| sparse_lock_mut::<T>(set.as_mut()))
+                .ok_or_else(|| internal::<T>("missing sparse set"))?
+                .get_mut()
+                .map_err(|failure| failure.into_error::<T>())?
+                .get_mut(entity)
                 .ok_or_else(missing)?,
         };
         ticks.changed = tick;
@@ -363,10 +378,10 @@ impl World {
                 .is_some_and(|archetype| archetype.contains(id))),
             StorageType::SparseSet => {
                 let set = self
-                    .sparse_set(id)?
-                    .try_borrow()
-                    .map_err(|_| borrow_conflict::<T>())?;
-                Ok(set.contains(entity))
+                    .sparse_lock::<T>(id)?
+                    .read()
+                    .map_err(|failure| failure.into_error::<T>())?;
+                Ok(set.dense_index(entity).is_some())
             }
         }
     }
@@ -399,14 +414,16 @@ impl World {
     pub fn insert_resource<R: Resource>(&mut self, resource: R) -> Option<R> {
         let previous = self
             .resources
-            .insert(TypeId::of::<R>(), RefCell::new(Box::new(resource)));
-        previous.and_then(|cell| cell.into_inner().downcast::<R>().ok().map(|boxed| *boxed))
+            .insert(TypeId::of::<R>(), Box::new(Locked::new(resource)));
+        previous.and_then(take_resource::<R>)
     }
 
-    /// Removes and returns resource `R`.
+    /// Removes and returns resource `R`. A value poisoned by a panic is
+    /// returned too: the caller owns it now.
     pub fn remove_resource<R: Resource>(&mut self) -> Option<R> {
-        let cell = self.resources.remove(&TypeId::of::<R>())?;
-        cell.into_inner().downcast::<R>().ok().map(|boxed| *boxed)
+        self.resources
+            .remove(&TypeId::of::<R>())
+            .and_then(take_resource::<R>)
     }
 
     /// Whether resource `R` is stored.
@@ -418,59 +435,95 @@ impl World {
     ///
     /// # Errors
     ///
-    /// [`EcsErrorKind::MissingResource`] or [`EcsErrorKind::BorrowConflict`].
+    /// [`EcsErrorKind::MissingResource`], [`EcsErrorKind::BorrowConflict`] or
+    /// [`EcsErrorKind::Poisoned`].
     #[track_caller]
-    pub fn resource<R: Resource>(&self) -> Result<Ref<'_, R>, EcsError> {
+    pub fn resource<R: Resource>(&self) -> Result<Res<'_, R>, EcsError> {
         let caller = Location::caller();
         self.resource_at::<R>().map_err(|error| error.at(caller))
     }
 
-    fn resource_at<R: Resource>(&self) -> Result<Ref<'_, R>, EcsError> {
-        let guard = self
-            .resource_cell::<R>()?
-            .try_borrow()
-            .map_err(|_| borrow_conflict::<R>())?;
-        Ref::filter_map(guard, |boxed| (**boxed).downcast_ref::<R>())
-            .map_err(|_| internal::<R>("resource type mismatch"))
+    fn resource_at<R: Resource>(&self) -> Result<Res<'_, R>, EcsError> {
+        self.resource_lock::<R>()?
+            .read()
+            .map(Res)
+            .map_err(|failure| failure.into_error::<R>())
     }
 
     /// Mutably borrows resource `R`.
     ///
     /// # Errors
     ///
-    /// [`EcsErrorKind::MissingResource`] or [`EcsErrorKind::BorrowConflict`].
+    /// [`EcsErrorKind::MissingResource`], [`EcsErrorKind::BorrowConflict`] or
+    /// [`EcsErrorKind::Poisoned`].
     #[track_caller]
-    pub fn resource_mut<R: Resource>(&self) -> Result<RefMut<'_, R>, EcsError> {
+    pub fn resource_mut<R: Resource>(&self) -> Result<ResMut<'_, R>, EcsError> {
         let caller = Location::caller();
         self.resource_mut_at::<R>()
             .map_err(|error| error.at(caller))
     }
 
-    fn resource_mut_at<R: Resource>(&self) -> Result<RefMut<'_, R>, EcsError> {
-        let guard = self
-            .resource_cell::<R>()?
-            .try_borrow_mut()
-            .map_err(|_| borrow_conflict::<R>())?;
-        RefMut::filter_map(guard, |boxed| (**boxed).downcast_mut::<R>())
-            .map_err(|_| internal::<R>("resource type mismatch"))
+    fn resource_mut_at<R: Resource>(&self) -> Result<ResMut<'_, R>, EcsError> {
+        self.resource_lock::<R>()?
+            .write()
+            .map(ResMut)
+            .map_err(|failure| failure.into_error::<R>())
     }
 
     #[track_caller]
-    fn resource_cell<R: Resource>(&self) -> Result<&ResourceCell, EcsError> {
-        self.resources.get(&TypeId::of::<R>()).ok_or_else(|| {
-            EcsError::new(EcsErrorKind::MissingResource).with_detail(type_name::<R>())
-        })
+    fn resource_lock<R: Resource>(&self) -> Result<&Locked<R>, EcsError> {
+        let Some(cell) = self.resources.get(&TypeId::of::<R>()) else {
+            return Err(EcsError::new(EcsErrorKind::MissingResource).with_detail(type_name::<R>()));
+        };
+        let cell: &dyn Any = cell.as_ref();
+        cell.downcast_ref::<Locked<R>>()
+            .ok_or_else(|| internal::<R>("resource type mismatch"))
     }
 
+    /// Typed sparse set of component `T` (registered with id `id`).
     #[track_caller]
-    pub(crate) fn sparse_set(
+    pub(crate) fn sparse_lock<T: Component>(
         &self,
         id: ComponentId,
-    ) -> Result<&RefCell<Box<dyn AnySparseSet>>, EcsError> {
-        self.sparse_sets
-            .get(id.index())
-            .and_then(Option::as_ref)
-            .ok_or_else(|| EcsError::new(EcsErrorKind::Internal).with_detail("missing sparse set"))
+    ) -> Result<&Locked<SparseSet<T>>, EcsError> {
+        let Some(set) = self.sparse_sets.get(id.index()).and_then(Option::as_ref) else {
+            return Err(internal::<T>("missing sparse set"));
+        };
+        sparse_lock::<T>(set.as_ref()).ok_or_else(|| internal::<T>("sparse set mismatch"))
+    }
+
+    /// Fails with [`EcsErrorKind::Poisoned`] if a column of `archetypes`, or a
+    /// sparse set among `sparse` (`None`: every sparse set), was poisoned by
+    /// a panic. Structural changes check first, so they never stop half-way
+    /// and leave columns of different lengths.
+    #[track_caller]
+    fn ensure_unpoisoned(
+        &self,
+        archetypes: &[ArchetypeId],
+        sparse: Option<&[ComponentId]>,
+    ) -> Result<(), EcsError> {
+        let poisoned = |id: ComponentId| {
+            let name = self.components.info(id).map_or("?", |info| info.name);
+            EcsError::new(EcsErrorKind::Poisoned).with_detail(format!("`{name}`"))
+        };
+        for &archetype in archetypes {
+            let Some(archetype) = self.archetypes.get(archetype) else {
+                continue;
+            };
+            for (&id, column) in archetype.components.iter().zip(&archetype.columns) {
+                if column.is_poisoned() {
+                    return Err(poisoned(id));
+                }
+            }
+        }
+        for (index, set) in self.sparse_sets.iter().enumerate() {
+            let id = ComponentId::from_index(index);
+            let in_scope = sparse.is_none_or(|ids| ids.contains(&id));
+            if in_scope && set.as_ref().is_some_and(|set| set.is_poisoned()) {
+                return Err(poisoned(id));
+            }
+        }
+        Ok(())
     }
 
     /// Makes every entity reserved through `&World` (command buffers) live,
@@ -524,7 +577,7 @@ impl World {
             if let Some(info) = self.components.info(id)
                 && info.storage == StorageType::SparseSet
             {
-                *slot = Some(RefCell::new((info.new_sparse_set)()));
+                *slot = Some((info.new_sparse_set)());
             }
         }
     }
@@ -564,18 +617,11 @@ impl World {
     ) -> Result<usize, EcsError> {
         let (source, destination) = self.archetypes.pair_mut(from.archetype, target)?;
         for (id, column) in source.components.iter().zip(source.columns.iter_mut()) {
-            let column = column.get_mut();
-            let moved = match destination.column_mut(*id) {
-                Some(destination_column) => {
-                    column.swap_remove_into(from.row, destination_column.as_mut())
-                }
+            match destination.column_mut(*id) {
+                Some(destination_column) => column.swap_remove_into(from.row, destination_column),
                 None => column.swap_remove_drop(from.row),
-            };
-            if !moved {
-                return Err(
-                    EcsError::new(EcsErrorKind::Internal).with_detail("move row out of range")
-                );
             }
+            .map_err(|fault| fault.into_error("move between archetypes"))?;
         }
         let swapped = source.swap_remove_entity(from.row)?;
         let row = destination.entities.len();
@@ -625,9 +671,24 @@ pub(crate) fn missing_component<T>(entity: Entity) -> EcsError {
         .with_detail(format!("{entity} has no `{}`", type_name::<T>()))
 }
 
+/// Typed column of table component `T` (registered with id `id`) in
+/// `archetype`.
 #[track_caller]
-pub(crate) fn borrow_conflict<T>() -> EcsError {
-    EcsError::new(EcsErrorKind::BorrowConflict).with_detail(format!("`{}`", type_name::<T>()))
+pub(crate) fn table_lock<T: Component>(
+    archetype: &Archetype,
+    id: ComponentId,
+) -> Result<&Locked<Column<T>>, EcsError> {
+    let Some(column) = archetype.column(id) else {
+        return Err(internal::<T>("missing table column"));
+    };
+    column_lock::<T>(column).ok_or_else(|| internal::<T>("table column mismatch"))
+}
+
+/// Unwraps a resource cell taken out of the map. Poisoning is ignored: the
+/// value is owned again and no borrow of it is live.
+fn take_resource<R: Resource>(cell: ResourceCell) -> Option<R> {
+    let lock = cell.downcast::<Locked<R>>().ok()?;
+    Some(lock.into_inner())
 }
 
 #[track_caller]

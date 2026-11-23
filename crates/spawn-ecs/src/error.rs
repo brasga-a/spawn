@@ -44,6 +44,10 @@ pub enum EcsErrorKind {
     /// `ECS-0012`: an internal storage invariant was violated. Always a bug in
     /// `spawn-ecs`; reported instead of panicking.
     Internal,
+    /// `ECS-0013`: storage was poisoned: a panic happened while it was
+    /// mutably borrowed (for example inside a query closure), so its contents
+    /// may be logically inconsistent. Every later access to it fails.
+    Poisoned,
 }
 
 impl EcsErrorKind {
@@ -62,6 +66,7 @@ impl EcsErrorKind {
             Self::SystemFailed => "ECS-0010",
             Self::WorldMismatch => "ECS-0011",
             Self::Internal => "ECS-0012",
+            Self::Poisoned => "ECS-0013",
         }
     }
 
@@ -80,6 +85,7 @@ impl EcsErrorKind {
             Self::SystemFailed => "system failed",
             Self::WorldMismatch => "command buffer belongs to a different world",
             Self::Internal => "internal ECS storage invariant violated",
+            Self::Poisoned => "storage poisoned by a panic during a mutable borrow",
         }
     }
 }
@@ -237,9 +243,10 @@ mod tests {
             EcsErrorKind::SystemFailed,
             EcsErrorKind::WorldMismatch,
             EcsErrorKind::Internal,
+            EcsErrorKind::Poisoned,
         ];
         let codes: Vec<_> = kinds.iter().map(|kind| kind.code()).collect();
-        let expected: Vec<String> = (1..=12).map(|n| format!("ECS-{n:04}")).collect();
+        let expected: Vec<String> = (1..=13).map(|n| format!("ECS-{n:04}")).collect();
         assert_eq!(codes, expected);
     }
 

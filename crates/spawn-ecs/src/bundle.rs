@@ -1,11 +1,9 @@
 //! Bundles: groups of components inserted or removed together.
 
-use std::cell::RefCell;
-
 use crate::component::{Component, ComponentId, Components, StorageType};
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsErrorKind};
-use crate::storage::{AnySparseSet, Archetype, downcast_column_mut, downcast_sparse_mut};
+use crate::storage::{AnySparseSet, Archetype, column_lock_mut, sparse_lock_mut};
 
 /// A group of components spawned, inserted or removed together.
 ///
@@ -70,7 +68,7 @@ pub struct BundleWriter<'a> {
     pub(crate) components: &'a Components,
     pub(crate) archetype: &'a mut Archetype,
     pub(crate) row: usize,
-    pub(crate) sparse_sets: &'a mut [Option<RefCell<Box<dyn AnySparseSet>>>],
+    pub(crate) sparse_sets: &'a mut [Option<Box<dyn AnySparseSet>>],
     pub(crate) entity: Entity,
     pub(crate) tick: u64,
 }
@@ -98,8 +96,10 @@ impl BundleWriter<'_> {
                 let column = self
                     .archetype
                     .column_mut(id)
-                    .and_then(|column| downcast_column_mut::<T>(column.as_mut()))
-                    .ok_or_else(|| internal("missing table column"))?;
+                    .and_then(column_lock_mut::<T>)
+                    .ok_or_else(|| internal("missing table column"))?
+                    .get_mut()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 if column.write(self.row, value, self.tick) {
                     Ok(())
                 } else {
@@ -111,8 +111,10 @@ impl BundleWriter<'_> {
                     .sparse_sets
                     .get_mut(id.index())
                     .and_then(Option::as_mut)
-                    .and_then(|set| downcast_sparse_mut::<T>(set.get_mut().as_mut()))
-                    .ok_or_else(|| internal("missing sparse set"))?;
+                    .and_then(|set| sparse_lock_mut::<T>(set.as_mut()))
+                    .ok_or_else(|| internal("missing sparse set"))?
+                    .get_mut()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 if set.insert(self.entity, value, self.tick) {
                     Ok(())
                 } else {

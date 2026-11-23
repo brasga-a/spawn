@@ -4,7 +4,7 @@
 use std::any::{TypeId, type_name};
 use std::collections::HashMap;
 
-use crate::storage::{AnyColumn, AnySparseSet, Column, SparseSet};
+use crate::storage::{AnyColumn, AnySparseSet, Column, Locked, SparseSet};
 
 /// Plain data attached to entities.
 ///
@@ -77,11 +77,11 @@ pub(crate) struct Components {
 }
 
 fn new_column<T: Component>() -> Box<dyn AnyColumn> {
-    Box::new(Column::<T>::new())
+    Box::new(Locked::new(Column::<T>::new()))
 }
 
 fn new_sparse_set<T: Component>() -> Box<dyn AnySparseSet> {
-    Box::new(SparseSet::<T>::new())
+    Box::new(Locked::new(SparseSet::<T>::new()))
 }
 
 impl Components {

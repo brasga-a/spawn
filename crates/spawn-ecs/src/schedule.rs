@@ -6,11 +6,11 @@
 //! may overlap; running them in parallel will not change results because
 //! commands are applied in system order.
 
-use std::cell::{Ref, RefMut};
 use std::fmt;
 use std::panic::Location;
 
 use crate::access::{Access, AccessKey, AccessMode};
+use crate::borrow::{ComponentRef, Res, ResMut};
 use crate::bundle::Bundle;
 use crate::commands::Commands;
 use crate::component::Component;
@@ -225,7 +225,7 @@ impl<'a> SystemCtx<'a> {
     ///
     /// [`EcsErrorKind::UndeclaredAccess`] or the errors of [`World::get`].
     #[track_caller]
-    pub fn get<T: Component>(&self, entity: Entity) -> Result<Ref<'a, T>, EcsError> {
+    pub fn get<T: Component>(&self, entity: Entity) -> Result<ComponentRef<'a, T>, EcsError> {
         self.require(AccessKey::component::<T>(), AccessMode::Read)?;
         self.world.get::<T>(entity)
     }
@@ -236,7 +236,7 @@ impl<'a> SystemCtx<'a> {
     ///
     /// [`EcsErrorKind::UndeclaredAccess`] or the errors of [`World::resource`].
     #[track_caller]
-    pub fn resource<R: Resource>(&self) -> Result<Ref<'a, R>, EcsError> {
+    pub fn resource<R: Resource>(&self) -> Result<Res<'a, R>, EcsError> {
         self.require(AccessKey::resource::<R>(), AccessMode::Read)?;
         self.world.resource::<R>()
     }
@@ -248,7 +248,7 @@ impl<'a> SystemCtx<'a> {
     /// [`EcsErrorKind::UndeclaredAccess`] or the errors of
     /// [`World::resource_mut`].
     #[track_caller]
-    pub fn resource_mut<R: Resource>(&self) -> Result<RefMut<'a, R>, EcsError> {
+    pub fn resource_mut<R: Resource>(&self) -> Result<ResMut<'a, R>, EcsError> {
         self.require(AccessKey::resource::<R>(), AccessMode::Write)?;
         self.world.resource_mut::<R>()
     }

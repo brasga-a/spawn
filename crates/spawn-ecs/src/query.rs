@@ -10,20 +10,17 @@
 //! Items are handed to a closure ([`Query::for_each`]) and live only for
 //! that call, which keeps the implementation free of `unsafe`.
 
-use std::cell::{Ref, RefMut};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
+use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use crate::access::{AccessKey, AccessMode};
 use crate::component::{Component, StorageType};
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsErrorKind};
-use crate::storage::{
-    Archetype, Column, SparseSet, downcast_column, downcast_column_mut, downcast_sparse,
-    downcast_sparse_mut,
-};
-use crate::world::{World, borrow_conflict, internal};
+use crate::storage::{Archetype, Column, SparseSet};
+use crate::world::{World, internal, table_lock};
 
 /// Data fetched by a query. Implemented for `&T`, `&mut T` (yielding
 /// [`Mut<T>`]), [`Entity`] and tuples of up to twelve of them.
@@ -118,8 +115,8 @@ impl<T> DerefMut for Mut<'_, T> {
 pub struct ReadFetch<'w, T>(ReadInner<'w, T>);
 
 enum ReadInner<'w, T> {
-    Table(Ref<'w, Column<T>>),
-    Sparse(Ref<'w, SparseSet<T>>),
+    Table(RwLockReadGuard<'w, Column<T>>),
+    Sparse(RwLockReadGuard<'w, SparseSet<T>>),
 }
 
 /// Fetch of `&mut T`.
@@ -129,8 +126,8 @@ pub struct WriteFetch<'w, T> {
 }
 
 enum WriteInner<'w, T> {
-    Table(RefMut<'w, Column<T>>),
-    Sparse(RefMut<'w, SparseSet<T>>),
+    Table(RwLockWriteGuard<'w, Column<T>>),
+    Sparse(RwLockWriteGuard<'w, SparseSet<T>>),
 }
 
 fn table_matches<T: Component>(world: &World, archetype: &Archetype) -> bool {
@@ -161,21 +158,16 @@ impl<T: Component> QueryData for &T {
             .ok_or_else(|| internal::<T>("query fetch of unregistered component"))?;
         match T::STORAGE {
             StorageType::Table => {
-                let cell = archetype
-                    .column(id)
-                    .ok_or_else(|| internal::<T>("query fetch of missing column"))?;
-                let guard = cell.try_borrow().map_err(|_| borrow_conflict::<T>())?;
-                let guard = Ref::filter_map(guard, |column| downcast_column::<T>(column.as_ref()))
-                    .map_err(|_| internal::<T>("table column mismatch"))?;
+                let guard = table_lock::<T>(archetype, id)?
+                    .read()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 Ok(ReadFetch(ReadInner::Table(guard)))
             }
             StorageType::SparseSet => {
                 let guard = world
-                    .sparse_set(id)?
-                    .try_borrow()
-                    .map_err(|_| borrow_conflict::<T>())?;
-                let guard = Ref::filter_map(guard, |set| downcast_sparse::<T>(set.as_ref()))
-                    .map_err(|_| internal::<T>("sparse set mismatch"))?;
+                    .sparse_lock::<T>(id)?
+                    .read()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 Ok(ReadFetch(ReadInner::Sparse(guard)))
             }
         }
@@ -210,22 +202,16 @@ impl<T: Component> QueryData for &mut T {
             .ok_or_else(|| internal::<T>("query fetch of unregistered component"))?;
         let inner = match T::STORAGE {
             StorageType::Table => {
-                let cell = archetype
-                    .column(id)
-                    .ok_or_else(|| internal::<T>("query fetch of missing column"))?;
-                let guard = cell.try_borrow_mut().map_err(|_| borrow_conflict::<T>())?;
-                let guard =
-                    RefMut::filter_map(guard, |column| downcast_column_mut::<T>(column.as_mut()))
-                        .map_err(|_| internal::<T>("table column mismatch"))?;
+                let guard = table_lock::<T>(archetype, id)?
+                    .write()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 WriteInner::Table(guard)
             }
             StorageType::SparseSet => {
                 let guard = world
-                    .sparse_set(id)?
-                    .try_borrow_mut()
-                    .map_err(|_| borrow_conflict::<T>())?;
-                let guard = RefMut::filter_map(guard, |set| downcast_sparse_mut::<T>(set.as_mut()))
-                    .map_err(|_| internal::<T>("sparse set mismatch"))?;
+                    .sparse_lock::<T>(id)?
+                    .write()
+                    .map_err(|failure| failure.into_error::<T>())?;
                 WriteInner::Sparse(guard)
             }
         };
@@ -344,12 +330,12 @@ fn filter_sparse_presence<T: Component>(
         return Ok(());
     };
     let set = world
-        .sparse_set(id)?
-        .try_borrow()
-        .map_err(|_| borrow_conflict::<T>())?;
+        .sparse_lock::<T>(id)?
+        .read()
+        .map_err(|failure| failure.into_error::<T>())?;
     let entities = archetype.entities().iter().skip(first_row);
     for (keep, &entity) in mask.iter_mut().zip(entities) {
-        if set.contains(entity) != keep_if_present {
+        if set.dense_index(entity).is_some() != keep_if_present {
             *keep = false;
         }
     }
@@ -370,13 +356,13 @@ fn filter_ticks<T: Component>(
     };
     match T::STORAGE {
         StorageType::Table => {
-            let Some(cell) = archetype.column(id) else {
+            if !archetype.contains(id) {
                 mask.fill(false);
                 return Ok(());
-            };
-            let column = cell.try_borrow().map_err(|_| borrow_conflict::<T>())?;
-            let column = downcast_column::<T>(column.as_ref())
-                .ok_or_else(|| internal::<T>("table column mismatch"))?;
+            }
+            let column = table_lock::<T>(archetype, id)?
+                .read()
+                .map_err(|failure| failure.into_error::<T>())?;
             let ticks = column.ticks.iter().skip(first_row);
             for (keep, ticks) in mask.iter_mut().zip(ticks) {
                 if !pass(ticks.added, ticks.changed) {
@@ -386,11 +372,9 @@ fn filter_ticks<T: Component>(
         }
         StorageType::SparseSet => {
             let set = world
-                .sparse_set(id)?
-                .try_borrow()
-                .map_err(|_| borrow_conflict::<T>())?;
-            let set = downcast_sparse::<T>(set.as_ref())
-                .ok_or_else(|| internal::<T>("sparse set mismatch"))?;
+                .sparse_lock::<T>(id)?
+                .read()
+                .map_err(|failure| failure.into_error::<T>())?;
             let entities = archetype.entities().iter().skip(first_row);
             for (keep, &entity) in mask.iter_mut().zip(entities) {
                 let passes = set
