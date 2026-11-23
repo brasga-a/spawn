@@ -897,8 +897,8 @@ fn fnd_t09_dependency_graph_headless_hygiene_and_genre_free_public_api()
     );
     assert_eq!(
         edges["spawn-render"],
-        BTreeSet::from(["spawn-math".to_owned()]),
-        "spawn-render must depend only on spawn-math (never spawn-platform or spawn-input): {:?}",
+        BTreeSet::from(["spawn-math".to_owned(), "spawn-profiler".to_owned()]),
+        "spawn-render must depend only on spawn-math and (behind `vulkan`) spawn-profiler (never spawn-platform or spawn-input): {:?}",
         edges["spawn-render"]
     );
     assert_eq!(

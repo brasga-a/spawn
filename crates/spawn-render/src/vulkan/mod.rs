@@ -54,6 +54,25 @@ use mesh::{PreparedMeshDraw, UploadedMesh, prepare_mesh_draws_into, prepare_mesh
 use pipeline::{CompiledPipeline, LoadedShader, OffscreenTarget};
 use surface::SurfaceOwner;
 pub(crate) use surface::SurfaceSource;
+
+/// Stable timing-scope names of one swapchain frame (`spawn-profiler`,
+/// ADR-0009). They nest inside the caller's frame scope (`frame.render` in
+/// `spawn-engine`) and are measured only with `spawn-profiler/timing`.
+mod frame_scopes {
+    /// Recreating the surface or swapchain (includes `vkDeviceWaitIdle`).
+    pub(super) const RECREATE: &str = "render.recreate";
+    /// Waiting for the frame slot's previous submission (timeline semaphore).
+    /// Under FIFO this absorbs GPU waits on the acquire semaphore.
+    pub(super) const WAIT_SLOT: &str = "render.wait_slot";
+    /// `vkAcquireNextImageKHR`: blocks while the compositor holds every image.
+    pub(super) const ACQUIRE: &str = "render.acquire";
+    /// Recording the pass into the slot's command buffer.
+    pub(super) const RECORD: &str = "render.record";
+    /// `vkQueueSubmit2`.
+    pub(super) const SUBMIT: &str = "render.submit";
+    /// `vkQueuePresentKHR`: Mesa's Wayland FIFO throttling may block here.
+    pub(super) const PRESENT: &str = "render.present";
+}
 use swapchain::{Swapchain, SwapchainBuild, query_chosen_surface_format};
 
 /// Longest a frame waits for a swapchain image. Short, so a hidden window
@@ -826,11 +845,13 @@ impl VulkanRenderer {
         match plan {
             FramePlan::Suspend => return Ok(FrameOutcome::Suspended),
             FramePlan::RecreateSurface => {
+                spawn_profiler::scope!(frame_scopes::RECREATE);
                 if !self.recreate_surface()? || !self.recreate_swapchain()? {
                     return Ok(self.idle_outcome());
                 }
             }
             FramePlan::RecreateSwapchain => {
+                spawn_profiler::scope!(frame_scopes::RECREATE);
                 if !self.recreate_swapchain()? {
                     return Ok(self.idle_outcome());
                 }
@@ -846,10 +867,12 @@ impl VulkanRenderer {
         draw: PendingPassDraw,
         expected_format: Option<vk::Format>,
     ) -> Result<FrameOutcome, RenderError> {
+        let wait_scope = spawn_profiler::ScopeTimer::start(frame_scopes::WAIT_SLOT);
         let ticket = self
             .frames
             .begin(&self.device)
             .map_err(|error| self.fatal(error))?;
+        drop(wait_scope);
         if let Ok(completed) = self.frames.completed_timeline(&self.device) {
             self.allocator.reclaim_completed(&self.device, completed);
         }
@@ -880,6 +903,7 @@ impl VulkanRenderer {
         }
 
         let timeout = u64::try_from(ACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        let acquire_scope = spawn_profiler::ScopeTimer::start(frame_scopes::ACQUIRE);
         // SAFETY: the swapchain and semaphore belong to this device; the
         // acquire semaphore is unsignaled because its slot's last submission
         // (which waited on it) completed in `begin`, and failed or timed-out
@@ -892,6 +916,7 @@ impl VulkanRenderer {
                 vk::Fence::null(),
             )
         };
+        drop(acquire_scope);
         let (image_index, status) = match acquired {
             Ok((index, false)) => (index, AcquireStatus::Success),
             Ok((index, true)) => (index, AcquireStatus::Suboptimal),
@@ -934,11 +959,15 @@ impl VulkanRenderer {
             clear_color,
         };
         let pass_draw = draw.into_pass_draw(&self.prepared_draws);
-        let recorded = self
-            .frames
-            .record_swapchain_pass(&self.device, &ticket, &pass_target, pass_draw)
-            .and_then(|()| self.frames.submit(&self.device, ticket, present));
-        recorded.map_err(|error| self.fatal(error))?;
+        let record_scope = spawn_profiler::ScopeTimer::start(frame_scopes::RECORD);
+        let recorded =
+            self.frames
+                .record_swapchain_pass(&self.device, &ticket, &pass_target, pass_draw);
+        drop(record_scope);
+        let submit_scope = spawn_profiler::ScopeTimer::start(frame_scopes::SUBMIT);
+        let submitted = recorded.and_then(|()| self.frames.submit(&self.device, ticket, present));
+        drop(submit_scope);
+        submitted.map_err(|error| self.fatal(error))?;
 
         let waits = [present];
         let swapchains = [handle];
@@ -947,6 +976,7 @@ impl VulkanRenderer {
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let present_scope = spawn_profiler::ScopeTimer::start(frame_scopes::PRESENT);
         // SAFETY: the image was acquired from this swapchain and the submission
         // that signals `present` was queued on the same queue.
         let presented = unsafe {
@@ -954,6 +984,7 @@ impl VulkanRenderer {
                 .swapchain
                 .queue_present(self.device.queue, &present_info)
         };
+        drop(present_scope);
         let status = match presented {
             Ok(false) => PresentStatus::Success,
             Ok(true) => PresentStatus::Suboptimal,

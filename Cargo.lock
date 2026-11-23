@@ -501,6 +501,7 @@ dependencies = [
  "proptest",
  "raw-window-handle",
  "spawn-math",
+ "spawn-profiler",
 ]
 
 [[package]]

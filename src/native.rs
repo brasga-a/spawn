@@ -182,6 +182,38 @@ mod linux {
         latest_grab: CursorGrabMode,
         /// Reused drain buffer for frame timing scopes (no per-report allocation).
         scope_stats: Vec<ScopeStats>,
+        /// Loop-iteration intervals since the previous report, bucketed.
+        pacing: FramePacing,
+    }
+
+    /// Loop-iteration intervals bucketed against a 60 Hz display. Under FIFO
+    /// one iteration presents one frame, so `late` counts frames that missed
+    /// one vertical blank (about 33 ms) and `stalled` longer hitches; averages
+    /// alone hide a 16.7/33.3 ms pattern.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct FramePacing {
+        /// Shorter than 20 ms.
+        on_time: u64,
+        /// 20 ms up to 37 ms.
+        late: u64,
+        /// 37 ms or longer.
+        stalled: u64,
+    }
+
+    impl FramePacing {
+        const LATE: Duration = Duration::from_millis(20);
+        const STALLED: Duration = Duration::from_millis(37);
+
+        fn record(&mut self, interval: Duration) {
+            let bucket = if interval < Self::LATE {
+                &mut self.on_time
+            } else if interval < Self::STALLED {
+                &mut self.late
+            } else {
+                &mut self.stalled
+            };
+            *bucket = bucket.saturating_add(1);
+        }
     }
 
     impl LinuxBackend {
@@ -192,12 +224,21 @@ mod linux {
                 latest_pose: None,
                 latest_grab: CursorGrabMode::None,
                 scope_stats: Vec::new(),
+                pacing: FramePacing::default(),
             }
         }
 
         /// Logs the timing scopes recorded since the previous report: one
-        /// `info` summary of whole frames and one `debug` line per scope.
+        /// `info` summary of whole frames, one `info` pacing histogram, and one
+        /// `debug` line per scope.
         fn report_frame_timing(&mut self, interval: Duration) {
+            let pacing = std::mem::take(&mut self.pacing);
+            info!(
+                "frame pacing";
+                on_time = pacing.on_time,
+                late = pacing.late,
+                stalled = pacing.stalled
+            );
             self.scope_stats.clear();
             spawn_profiler::drain_thread_scopes(&mut self.scope_stats);
             for stats in &self.scope_stats {
@@ -242,7 +283,11 @@ mod linux {
         fn read_elapsed(&mut self) -> Duration {
             let now = Instant::now();
             match self.last_instant.replace(now) {
-                Some(previous) => now.saturating_duration_since(previous),
+                Some(previous) => {
+                    let interval = now.saturating_duration_since(previous);
+                    self.pacing.record(interval);
+                    interval
+                }
                 None => Duration::ZERO,
             }
         }

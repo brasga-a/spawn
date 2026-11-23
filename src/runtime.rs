@@ -45,7 +45,10 @@ pub mod frame_scopes {
     /// Sampling the interpolated camera and building the draw list.
     pub const EXTRACT: &str = "frame.extract";
     /// Recording, submitting and presenting the frame (includes swapchain
-    /// image acquisition, so it absorbs vsync waits under `Fifo`).
+    /// image acquisition, so it absorbs vsync waits under `Fifo`). The
+    /// renderer splits it into `render.wait_slot`, `render.acquire`,
+    /// `render.record`, `render.submit`, `render.present` and
+    /// `render.recreate`.
     pub const RENDER: &str = "frame.render";
 }
 

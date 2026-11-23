@@ -22,7 +22,7 @@ How Spawn's subsystems fit together, derived from the [ADRs](../adr/README.md). 
 
 ## 2. Crate dependency plan
 
-Only `spawn-input -> spawn-core, spawn-platform` (without backend features) and root `spawn-engine -> spawn-core, spawn-input, spawn-math, spawn-platform, spawn-profiler, spawn-render` (`wayland` + `vulkan` enabled on Linux, `spawn-profiler/timing` through the root `profiling` feature) exist so far. The intended edges below follow the ADRs and [INVARIANTS](INVARIANTS.md); each is added only when code needs it.
+Only `spawn-input -> spawn-core, spawn-platform` (without backend features), `spawn-render -> spawn-math` plus `spawn-profiler` behind its `vulkan` feature, and root `spawn-engine -> spawn-core, spawn-input, spawn-math, spawn-platform, spawn-profiler, spawn-render` (`wayland` + `vulkan` enabled on Linux, `spawn-profiler/timing` through the root `profiling` feature) exist so far. The intended edges below follow the ADRs and [INVARIANTS](INVARIANTS.md); each is added only when code needs it.
 
 | Level | Crate | Intended `spawn-*` dependencies |
 | --- | --- | --- |
