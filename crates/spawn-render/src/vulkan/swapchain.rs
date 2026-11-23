@@ -26,6 +26,14 @@ pub(crate) struct Swapchain {
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
     pub present_semaphores: Vec<vk::Semaphore>,
+    /// Frames wait for an earlier presentation (`PresentModePreference::Paced`
+    /// with present wait available); presents then carry a `VkPresentIdKHR`.
+    pub paced: bool,
+    /// Present id of the latest queued present (0: none yet). Ids are per
+    /// swapchain and strictly increasing.
+    pub last_present_id: u64,
+    /// Latest present id already waited for, so a frame waits at most once.
+    pub waited_present_id: u64,
 }
 
 /// Result of creating a swapchain.
@@ -100,7 +108,8 @@ impl Swapchain {
             VkFailure::from_call("vkGetPhysicalDeviceSurfacePresentModesKHR", result)
         })?;
         let kinds: Vec<_> = modes.iter().map(|&mode| present_mode_kind(mode)).collect();
-        let present_mode = match choose_present_mode(preference, &kinds) {
+        let choice = choose_present_mode(preference, &kinds, device.present_wait.is_some());
+        let present_mode = match choice.kind {
             PresentModeKind::Mailbox => vk::PresentModeKHR::MAILBOX,
             PresentModeKind::Immediate => vk::PresentModeKHR::IMMEDIATE,
             PresentModeKind::Fifo | PresentModeKind::Other => vk::PresentModeKHR::FIFO,
@@ -152,6 +161,9 @@ impl Swapchain {
             images: Vec::new(),
             views: Vec::new(),
             present_semaphores: Vec::new(),
+            paced: choice.paced,
+            last_present_id: 0,
+            waited_present_id: 0,
         };
         // On error the partially built swapchain is destroyed here.
         match swapchain.create_image_resources(device) {

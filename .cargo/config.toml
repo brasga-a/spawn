@@ -1,0 +1,11 @@
+# Environment for `cargo run` / `cargo test` in this workspace.
+
+[env]
+# Mesa 26.2.5 on Hyprland 0.56.2 drives Wayland FIFO through wp_fifo_v1 +
+# wp_commit_timing_v1 and its own commit timestamps skip a refresh about every
+# 5 frames (48-50 fps on a 60 Hz display; docs/first-3d/VERIFICATION.md,
+# "Mesa/Hyprland pacing note"). `nowlts` disables those timestamps and restores
+# 60 Hz pacing. Only Mesa's Wayland WSI reads it. Not forced, so a value already
+# in the environment wins (`MESA_VK_WSI_DEBUG= cargo run` restores the default).
+# Development-only: shipped binaries do not get it.
+MESA_VK_WSI_DEBUG = "nowlts"

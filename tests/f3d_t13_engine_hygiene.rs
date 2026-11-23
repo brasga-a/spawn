@@ -45,7 +45,8 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
     assert!(edges["spawn-core"].is_empty());
     assert_eq!(
         edges["spawn-render"],
-        BTreeSet::from(["spawn-math".to_owned()])
+        BTreeSet::from(["spawn-math".to_owned(), "spawn-profiler".to_owned()]),
+        "spawn-render must depend only on spawn-math and (behind `vulkan`) spawn-profiler"
     );
     assert_eq!(
         edges["spawn-cli"],

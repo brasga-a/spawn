@@ -54,12 +54,52 @@ use mesh::{PreparedMeshDraw, UploadedMesh, prepare_mesh_draws_into, prepare_mesh
 use pipeline::{CompiledPipeline, LoadedShader, OffscreenTarget};
 use surface::SurfaceOwner;
 pub(crate) use surface::SurfaceSource;
+
+/// Stable timing-scope names of one swapchain frame (`spawn-profiler`,
+/// ADR-0009). They nest inside the caller's frame scope (`frame.render` in
+/// `spawn-engine`) and are measured only with `spawn-profiler/timing`.
+mod frame_scopes {
+    /// Recreating the surface or swapchain (includes `vkDeviceWaitIdle`).
+    pub(super) const RECREATE: &str = "render.recreate";
+    /// Waiting for the frame slot's previous submission (timeline semaphore).
+    /// Under FIFO this absorbs GPU waits on the acquire semaphore.
+    pub(super) const WAIT_SLOT: &str = "render.wait_slot";
+    /// `vkAcquireNextImageKHR`: blocks while the compositor holds every image.
+    pub(super) const ACQUIRE: &str = "render.acquire";
+    /// Recording the pass into the slot's command buffer.
+    pub(super) const RECORD: &str = "render.record";
+    /// `vkQueueSubmit2`.
+    pub(super) const SUBMIT: &str = "render.submit";
+    /// `vkQueuePresentKHR`: Mesa's Wayland FIFO throttling may block here.
+    pub(super) const PRESENT: &str = "render.present";
+    /// `vkWaitForPresentKHR` on an earlier frame (`Paced` only): the intended
+    /// vsync wait.
+    pub(super) const PRESENT_WAIT: &str = "render.present_wait";
+}
 use swapchain::{Swapchain, SwapchainBuild, query_chosen_surface_format};
 
 /// Longest a frame waits for a swapchain image. Short, so a hidden window
 /// whose compositor holds every image keeps the caller's loop responsive; a
 /// timeout skips the frame.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Presents a paced frame may run ahead of the display: frame `n` waits until
+/// present `n - PACED_PRESENTS_AHEAD` reached it, so one frame stays queued.
+///
+/// With `1` (wait for the previous frame) the wait returns at the page flip,
+/// when the compositor may already have composed the next refresh with the
+/// old buffer: on Hyprland 0.56.2 every commit then lands one refresh late and
+/// the rate halves (measured 31 fps on 60 Hz, 2026-11-23). With `2` each commit
+/// still lands two refreshes after its wait, but one is committed per refresh,
+/// so the display rate holds with about two refreshes of submit-to-scanout
+/// latency (FIFO with three images queues three).
+const PACED_PRESENTS_AHEAD: u64 = 2;
+
+/// Longest a paced frame waits for an earlier frame to reach the display.
+/// A compositor does not present hidden windows, so the wait gives up and the
+/// frame proceeds; three refreshes at 60 Hz keep visible frames unaffected and
+/// throttle a hidden window to about 20 fps.
+const PRESENT_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Builds the error for a failed Vulkan call. `VK_ERROR_DEVICE_LOST` maps to
 /// [`RenderErrorKind::DeviceLost`], everything else to
@@ -213,6 +253,55 @@ impl VulkanRenderer {
 
     pub(crate) fn info(&self) -> &RendererInfo {
         &self.info
+    }
+
+    /// Whether frames are paced with present wait (the active swapchain was
+    /// created for `PresentModePreference::Paced` with present wait available).
+    pub(crate) fn is_paced(&self) -> bool {
+        self.swapchain
+            .as_ref()
+            .is_some_and(|swapchain| swapchain.paced)
+    }
+
+    /// Under `Paced`, blocks until the frame [`PACED_PRESENTS_AHEAD`] presents
+    /// back reached the display (at most [`PRESENT_WAIT_TIMEOUT`]); otherwise
+    /// returns at once. Waits at most
+    /// once per presented frame, so calling it before sampling input and
+    /// again from the frame itself costs nothing extra.
+    pub(crate) fn pace_frame(&mut self) -> Result<(), RenderError> {
+        let Some(present_wait) = self.device.present_wait.as_ref() else {
+            return Ok(());
+        };
+        let Some(swapchain) = self.swapchain.as_mut() else {
+            return Ok(());
+        };
+        let present_id = swapchain
+            .last_present_id
+            .saturating_sub(PACED_PRESENTS_AHEAD - 1);
+        if !swapchain.paced || present_id == 0 || present_id <= swapchain.waited_present_id {
+            return Ok(());
+        }
+        swapchain.waited_present_id = present_id;
+        let timeout = u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        let waited = {
+            spawn_profiler::scope!(frame_scopes::PRESENT_WAIT);
+            // SAFETY: the swapchain belongs to this device, was created with
+            // the `presentWait` feature enabled, and queued `present_id` with a
+            // `VkPresentIdKHR`; it is only used from this thread.
+            unsafe { present_wait.wait_for_present(swapchain.handle, present_id, timeout) }
+        };
+        match waited {
+            // A timeout (hidden window) or an outdated or lost surface lets the
+            // frame proceed; acquire and present handle recovery.
+            Ok(())
+            | Err(
+                vk::Result::TIMEOUT
+                | vk::Result::SUBOPTIMAL_KHR
+                | vk::Result::ERROR_OUT_OF_DATE_KHR
+                | vk::Result::ERROR_SURFACE_LOST_KHR,
+            ) => Ok(()),
+            Err(result) => Err(self.fatal(vk_error("vkWaitForPresentKHR", result))),
+        }
     }
 
     pub(crate) fn state(&self) -> PresentationState {
@@ -826,11 +915,13 @@ impl VulkanRenderer {
         match plan {
             FramePlan::Suspend => return Ok(FrameOutcome::Suspended),
             FramePlan::RecreateSurface => {
+                spawn_profiler::scope!(frame_scopes::RECREATE);
                 if !self.recreate_surface()? || !self.recreate_swapchain()? {
                     return Ok(self.idle_outcome());
                 }
             }
             FramePlan::RecreateSwapchain => {
+                spawn_profiler::scope!(frame_scopes::RECREATE);
                 if !self.recreate_swapchain()? {
                     return Ok(self.idle_outcome());
                 }
@@ -846,10 +937,13 @@ impl VulkanRenderer {
         draw: PendingPassDraw,
         expected_format: Option<vk::Format>,
     ) -> Result<FrameOutcome, RenderError> {
+        self.pace_frame()?;
+        let wait_scope = spawn_profiler::ScopeTimer::start(frame_scopes::WAIT_SLOT);
         let ticket = self
             .frames
             .begin(&self.device)
             .map_err(|error| self.fatal(error))?;
+        drop(wait_scope);
         if let Ok(completed) = self.frames.completed_timeline(&self.device) {
             self.allocator.reclaim_completed(&self.device, completed);
         }
@@ -880,6 +974,7 @@ impl VulkanRenderer {
         }
 
         let timeout = u64::try_from(ACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        let acquire_scope = spawn_profiler::ScopeTimer::start(frame_scopes::ACQUIRE);
         // SAFETY: the swapchain and semaphore belong to this device; the
         // acquire semaphore is unsignaled because its slot's last submission
         // (which waited on it) completed in `begin`, and failed or timed-out
@@ -892,6 +987,7 @@ impl VulkanRenderer {
                 vk::Fence::null(),
             )
         };
+        drop(acquire_scope);
         let (image_index, status) = match acquired {
             Ok((index, false)) => (index, AcquireStatus::Success),
             Ok((index, true)) => (index, AcquireStatus::Suboptimal),
@@ -934,19 +1030,39 @@ impl VulkanRenderer {
             clear_color,
         };
         let pass_draw = draw.into_pass_draw(&self.prepared_draws);
-        let recorded = self
-            .frames
-            .record_swapchain_pass(&self.device, &ticket, &pass_target, pass_draw)
-            .and_then(|()| self.frames.submit(&self.device, ticket, present));
-        recorded.map_err(|error| self.fatal(error))?;
+        let record_scope = spawn_profiler::ScopeTimer::start(frame_scopes::RECORD);
+        let recorded =
+            self.frames
+                .record_swapchain_pass(&self.device, &ticket, &pass_target, pass_draw);
+        drop(record_scope);
+        let submit_scope = spawn_profiler::ScopeTimer::start(frame_scopes::SUBMIT);
+        let submitted = recorded.and_then(|()| self.frames.submit(&self.device, ticket, present));
+        drop(submit_scope);
+        submitted.map_err(|error| self.fatal(error))?;
 
         let waits = [present];
         let swapchains = [handle];
         let indices = [image_index];
-        let present_info = vk::PresentInfoKHR::default()
+        let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let paced_id = self
+            .swapchain
+            .as_mut()
+            .filter(|swapchain| swapchain.paced)
+            .map(|swapchain| {
+                // Strictly increasing per swapchain even when this present
+                // fails, as `VK_KHR_present_id` requires.
+                swapchain.last_present_id = swapchain.last_present_id.saturating_add(1);
+                swapchain.last_present_id
+            });
+        let present_ids = [paced_id.unwrap_or(0)];
+        let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
+        if paced_id.is_some() {
+            present_info = present_info.push_next(&mut present_id_info);
+        }
+        let present_scope = spawn_profiler::ScopeTimer::start(frame_scopes::PRESENT);
         // SAFETY: the image was acquired from this swapchain and the submission
         // that signals `present` was queued on the same queue.
         let presented = unsafe {
@@ -954,6 +1070,7 @@ impl VulkanRenderer {
                 .swapchain
                 .queue_present(self.device.queue, &present_info)
         };
+        drop(present_scope);
         let status = match presented {
             Ok(false) => PresentStatus::Success,
             Ok(true) => PresentStatus::Suboptimal,
@@ -1395,6 +1512,7 @@ mod gpu_tests {
             PresentModePreference::Fifo,
             PresentModePreference::Mailbox,
             PresentModePreference::Immediate,
+            PresentModePreference::Paced,
         ] {
             let mut renderer = renderer_with_mode(SurfaceSize::new(320, 240), mode);
             for frame in 0..32 {

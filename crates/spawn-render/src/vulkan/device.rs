@@ -20,6 +20,9 @@ pub(crate) struct DeviceOwner {
     pub queue: vk::Queue,
     pub queue_family: u32,
     pub swapchain: khr::swapchain::Device,
+    /// `VK_KHR_present_wait` (with `VK_KHR_present_id`) when the device has
+    /// both extensions and features; enables `PresentModePreference::Paced`.
+    pub present_wait: Option<khr::present_wait::Device>,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
     pub max_image_dimension_2d: u32,
@@ -54,7 +57,12 @@ impl DeviceOwner {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(choice.queue_family)
             .queue_priorities(&priorities)];
-        let extensions = [khr::swapchain::NAME.as_ptr()];
+        let present_wait = supports_present_wait(instance, physical)?;
+        let mut extensions = vec![khr::swapchain::NAME.as_ptr()];
+        if present_wait {
+            extensions.push(khr::present_id::NAME.as_ptr());
+            extensions.push(khr::present_wait::NAME.as_ptr());
+        }
         let required = RequiredFeatures::ALL;
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(required.timeline_semaphore)
@@ -76,11 +84,20 @@ impl DeviceOwner {
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(required.dynamic_rendering)
             .synchronization2(required.synchronization2);
-        let info = vk::DeviceCreateInfo::default()
+        let mut present_id_features =
+            vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut present_wait_features =
+            vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .push_next(&mut features12)
             .push_next(&mut features13);
+        if present_wait {
+            info = info
+                .push_next(&mut present_id_features)
+                .push_next(&mut present_wait_features);
+        }
         // SAFETY: `physical` was enumerated from this instance.
         let physical_props = unsafe { instance.instance.get_physical_device_properties(physical) };
         // SAFETY: `physical` was enumerated from this instance.
@@ -101,6 +118,8 @@ impl DeviceOwner {
             .ok_or_else(|| RenderError::new(RenderErrorKind::NoSuitableDevice))?;
         let owner = Self {
             swapchain: khr::swapchain::Device::new(&instance.instance, &device),
+            present_wait: present_wait
+                .then(|| khr::present_wait::Device::new(&instance.instance, &device)),
             debug_utils: instance
                 .debug_utils
                 .then(|| ext::debug_utils::Device::new(&instance.instance, &device)),
@@ -115,7 +134,7 @@ impl DeviceOwner {
             max_vertex_input_attributes: physical_props.limits.max_vertex_input_attributes,
             max_vertex_input_binding_stride: physical_props.limits.max_vertex_input_binding_stride,
         };
-        let info = renderer_info(instance, physical, chosen_candidate);
+        let info = renderer_info(instance, physical, chosen_candidate, present_wait);
         Ok((owner, info))
     }
 
@@ -295,10 +314,42 @@ fn query_candidate(
     })
 }
 
+/// Whether `physical` offers `VK_KHR_present_id` and `VK_KHR_present_wait`
+/// with their `presentId` and `presentWait` features.
+fn supports_present_wait(
+    instance: &InstanceOwner,
+    physical: vk::PhysicalDevice,
+) -> Result<bool, RenderError> {
+    let vk_instance = &instance.instance;
+    // SAFETY: `physical` was enumerated from this instance.
+    let extensions = unsafe { vk_instance.enumerate_device_extension_properties(physical) }
+        .map_err(|result| vk_error("vkEnumerateDeviceExtensionProperties", result))?;
+    let has = |name: &CStr| {
+        extensions
+            .iter()
+            .any(|properties| properties.extension_name_as_c_str() == Ok(name))
+    };
+    if !has(khr::present_id::NAME) || !has(khr::present_wait::NAME) {
+        return Ok(false);
+    }
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+    let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+    {
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut present_id)
+            .push_next(&mut present_wait);
+        // SAFETY: `physical` was enumerated from this instance and exposes
+        // both extensions, so both feature structures are valid to chain.
+        unsafe { vk_instance.get_physical_device_features2(physical, &mut features) };
+    }
+    Ok(present_id.present_id == vk::TRUE && present_wait.present_wait == vk::TRUE)
+}
+
 fn renderer_info(
     instance: &InstanceOwner,
     physical: vk::PhysicalDevice,
     candidate: &DeviceCandidate,
+    present_wait: bool,
 ) -> RendererInfo {
     let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
     {
@@ -329,5 +380,6 @@ fn renderer_info(
         driver: driver.trim().to_owned(),
         validation_enabled: instance.validation_enabled(),
         sync_validation_enabled: instance.sync_validation_enabled(),
+        present_wait,
     }
 }

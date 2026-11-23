@@ -96,6 +96,14 @@ pub enum PresentModePreference {
     Mailbox,
     /// Present immediately; may tear.
     Immediate,
+    /// One frame per displayed refresh with a short queue: Mailbox
+    /// presentation, with each frame waiting (`VK_KHR_present_wait`) until the
+    /// frame two presents back reached the display. Never tears, renders at the
+    /// display rate with one frame queued, and avoids WSI FIFO pacing
+    /// paths (such as Mesa's Wayland `wp_commit_timing_v1` timestamps, which
+    /// skip refreshes on some compositors). Falls back to [`Self::Fifo`] when
+    /// the device lacks present wait or the surface lacks Mailbox.
+    Paced,
 }
 
 /// Whether to enable the Khronos validation layer.
@@ -221,6 +229,9 @@ pub struct RendererInfo {
     /// Whether Khronos synchronization validation (`VK_EXT_validation_features`)
     /// is active alongside the validation layer.
     pub sync_validation_enabled: bool,
+    /// Whether `VK_KHR_present_id` + `VK_KHR_present_wait` are enabled, which
+    /// [`PresentModePreference::Paced`] needs.
+    pub present_wait: bool,
 }
 
 /// Color target family a graphics pipeline renders into.
