@@ -998,6 +998,7 @@ fn fnd_t09_dependency_graph_headless_hygiene_and_genre_free_public_api()
         "crates/spawn-platform/src",
         "crates/spawn-input/src",
         "crates/spawn-render/src",
+        "crates/spawn-ecs/src",
         "src",
     ] {
         audit_public_api_dir(&root.join(dir))?;

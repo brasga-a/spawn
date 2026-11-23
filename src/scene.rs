@@ -3,12 +3,18 @@
 //!
 //! Generates indexed counter-clockwise (`VK_FRONT_FACE_COUNTER_CLOCKWISE`) 3D
 //! reference geometry in Rust memory at startup — zero external glTF or texture
-//! files — and extracts camera-relative `f32` [`MeshDraw`] lists per frame from
-//! `f64` [`WorldPos`] placements without steady-state heap allocation.
+//! files. The scene is authored data ([`ProceduralScene`]: mesh templates plus
+//! [`SceneInstance`] placements); [`ProceduralScene::spawn_into`] instantiates
+//! every placement as a `spawn-ecs` entity with [`WorldTransform`],
+//! [`MeshInstance`] and [`SurfaceTint`] components, and
+//! [`extract_mesh_draws`] queries those entities each frame for camera-relative
+//! `f32` [`MeshDraw`] lists from `f64` [`WorldPos`] placements without
+//! steady-state heap allocation.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+use spawn_ecs::{Component, EcsError, Entity, World};
 use spawn_math::{Quat, Vec3, Vec4, WorldPos, det};
 use spawn_render::{MeshDescriptor, MeshDraw, MeshHandle, MeshVertex};
 
@@ -134,8 +140,66 @@ impl SceneInstance {
     }
 }
 
+/// ECS component: absolute placement of a scene object (`SPN-INV-051`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldTransform {
+    /// Absolute `f64` world-space position in meters.
+    pub world_pos: WorldPos,
+    /// Local-to-world unit quaternion rotation.
+    pub rotation: Quat,
+    /// Local non-uniform scale (`m`).
+    pub scale: Vec3,
+}
+
+impl Component for WorldTransform {}
+
+/// ECS component: which uploaded mesh template draws the entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshInstance {
+    /// Index into [`ProceduralScene::meshes`] (and the matching uploaded
+    /// [`MeshHandle`] list).
+    pub mesh_index: usize,
+}
+
+impl Component for MeshInstance {}
+
+/// ECS component: flat color and shading blend of a drawn entity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceTint {
+    /// Linear RGBA multiplier applied in `shaders/mesh_3d.slang`.
+    pub base_color: Vec4,
+    /// Blend between flat unlit color (`0.0`) and directional shading (`1.0`).
+    pub shade_weight: f32,
+}
+
+impl Component for SurfaceTint {}
+
+impl SceneInstance {
+    /// Components of the entity this placement becomes.
+    #[must_use]
+    pub const fn components(&self) -> (WorldTransform, MeshInstance, SurfaceTint) {
+        (
+            WorldTransform {
+                world_pos: self.world_pos,
+                rotation: self.rotation,
+                scale: self.scale,
+            },
+            MeshInstance {
+                mesh_index: self.mesh_index,
+            },
+            SurfaceTint {
+                base_color: self.base_color,
+                shade_weight: self.shade_weight,
+            },
+        )
+    }
+}
+
 /// Deterministic procedural 3D scene composed of reusable [`ProceduralMesh`]
 /// templates and `f64` [`SceneInstance`] placements.
+///
+/// This is authored scene data; at run time the placements live as entities
+/// in a `spawn-ecs` [`World`] ([`ProceduralScene::spawn_into`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProceduralScene {
     meshes: Vec<ProceduralMesh>,
@@ -274,7 +338,8 @@ impl ProceduralScene {
         &self.meshes
     }
 
-    /// World-space object placements rendered each frame.
+    /// Authored world-space object placements, spawned as entities by
+    /// [`ProceduralScene::spawn_into`].
     pub fn instances(&self) -> &[SceneInstance] {
         &self.instances
     }
@@ -332,51 +397,104 @@ impl ProceduralScene {
         Ok(())
     }
 
-    /// Clears `out` and populates camera-relative `f32` [`MeshDraw`] items for
-    /// all scene instances using `presentation.world_pos` (`SPN-INV-052`).
-    ///
-    /// Once `out` has capacity `>= self.instances.len()`, subsequent calls perform
-    /// zero heap allocations (`F3D-NFR-05`).
+    /// Spawns one entity per placement into `world`, in placement order, each
+    /// with [`WorldTransform`], [`MeshInstance`] and [`SurfaceTint`]. Returns
+    /// the entities in the same order.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineErrorKind::Scene`] (`ENGN-0010`) if `mesh_handles.len()`
-    /// does not match `self.meshes.len()`.
+    /// Returns [`EngineErrorKind::Scene`] (`ENGN-0010`) if the scene fails
+    /// [`ProceduralScene::validate`] or the world refuses a spawn (for example
+    /// its entity limit is reached).
     #[track_caller]
-    pub fn extract_draws(
-        &self,
-        mesh_handles: &[MeshHandle],
-        presentation: &CameraPresentation,
-        out: &mut Vec<MeshDraw>,
-    ) -> Result<(), EngineError> {
-        if mesh_handles.len() != self.meshes.len() {
-            return Err(
-                EngineError::new(EngineErrorKind::Scene).with_detail(format!(
-                    "expected {} uploaded MeshHandles for procedural scene, got {}",
-                    self.meshes.len(),
-                    mesh_handles.len()
-                )),
-            );
-        }
-        out.clear();
-        out.reserve(self.instances.len());
+    pub fn spawn_into(&self, world: &mut World) -> Result<Vec<Entity>, EngineError> {
+        self.validate()?;
+        let mut entities = Vec::with_capacity(self.instances.len());
         for (idx, instance) in self.instances.iter().enumerate() {
-            let handle = *mesh_handles.get(instance.mesh_index).ok_or_else(|| {
-                EngineError::new(EngineErrorKind::Scene).with_detail(format!(
-                    "scene instance[{idx}] mesh_index {} out of bounds",
-                    instance.mesh_index
-                ))
-            })?;
-            let draw = presentation
-                .extract_draw(handle, instance.world_pos)
-                .with_rotation(instance.rotation)
-                .with_scale(instance.scale)
-                .with_base_color(instance.base_color)
-                .with_shade_weight(instance.shade_weight);
-            out.push(draw);
+            let entity = world
+                .spawn(instance.components())
+                .map_err(|err| ecs_error(format!("spawning scene instance[{idx}]"), &err))?;
+            entities.push(entity);
         }
-        Ok(())
+        Ok(entities)
     }
+}
+
+/// Number of entities [`extract_mesh_draws`] would draw.
+///
+/// # Errors
+///
+/// Returns [`EngineErrorKind::Scene`] (`ENGN-0010`) if the components are
+/// mutably borrowed elsewhere.
+#[track_caller]
+pub fn mesh_instance_count(world: &World) -> Result<usize, EngineError> {
+    world
+        .query::<(&WorldTransform, &MeshInstance, &SurfaceTint)>()
+        .and_then(|query| query.count())
+        .map_err(|err| ecs_error("counting mesh instances".to_owned(), &err))
+}
+
+/// Clears `out` and populates camera-relative `f32` [`MeshDraw`] items for
+/// every entity with [`WorldTransform`], [`MeshInstance`] and [`SurfaceTint`],
+/// in `spawn-ecs` iteration order (spawn order for the procedural scene),
+/// using `presentation.world_pos` (`SPN-INV-052`).
+///
+/// Once `out` has capacity for every drawn entity, subsequent calls perform
+/// zero heap allocations (`F3D-NFR-05`).
+///
+/// # Errors
+///
+/// Returns [`EngineErrorKind::Scene`] (`ENGN-0010`) if an entity's
+/// `mesh_index` has no entry in `mesh_handles`, or the components are mutably
+/// borrowed elsewhere.
+#[track_caller]
+pub fn extract_mesh_draws(
+    world: &World,
+    mesh_handles: &[MeshHandle],
+    presentation: &CameraPresentation,
+    out: &mut Vec<MeshDraw>,
+) -> Result<(), EngineError> {
+    out.clear();
+    let mut failure: Option<EngineError> = None;
+    world
+        .query::<(Entity, &WorldTransform, &MeshInstance, &SurfaceTint)>()
+        .and_then(|query| {
+            query.for_each(|(entity, transform, mesh, tint)| {
+                if failure.is_some() {
+                    return;
+                }
+                let Some(&handle) = mesh_handles.get(mesh.mesh_index) else {
+                    failure = Some(
+                        EngineError::new(EngineErrorKind::Scene).with_detail(format!(
+                            "{entity} mesh_index {} out of bounds for {} uploaded MeshHandles",
+                            mesh.mesh_index,
+                            mesh_handles.len()
+                        )),
+                    );
+                    return;
+                };
+                out.push(
+                    presentation
+                        .extract_draw(handle, transform.world_pos)
+                        .with_rotation(transform.rotation)
+                        .with_scale(transform.scale)
+                        .with_base_color(tint.base_color)
+                        .with_shade_weight(tint.shade_weight),
+                );
+            })
+        })
+        .map_err(|err| ecs_error("querying mesh instances".to_owned(), &err))?;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[track_caller]
+fn ecs_error(detail: String, err: &EcsError) -> EngineError {
+    EngineError::new(EngineErrorKind::Scene)
+        .with_detail(detail)
+        .with_cause(err)
 }
 
 /// Builds a 24-vertex, 36-index unit cube (`[-0.5, +0.5]^3`) with per-face
@@ -607,6 +725,13 @@ mod tests {
     #[test]
     fn extract_draws_converts_world_positions_and_reuses_buffer_capacity() {
         let scene = ProceduralScene::default_scene().unwrap();
+        let mut world = World::new();
+        let entities = scene.spawn_into(&mut world).unwrap();
+        assert_eq!(entities.len(), scene.instances().len());
+        assert_eq!(
+            mesh_instance_count(&world).unwrap(),
+            scene.instances().len()
+        );
         let cam = FreeCamera::new(FreeCameraConfig::default()).unwrap();
         let pres = cam.sample_presentation(0.0, 16.0 / 9.0).unwrap();
         let handles = [
@@ -616,18 +741,78 @@ mod tests {
         ];
 
         let mut draws = Vec::new();
-        scene.extract_draws(&handles, &pres, &mut draws).unwrap();
+        extract_mesh_draws(&world, &handles, &pres, &mut draws).unwrap();
         assert_eq!(draws.len(), scene.instances().len());
         let cap_after_first = draws.capacity();
 
-        scene.extract_draws(&handles, &pres, &mut draws).unwrap();
+        extract_mesh_draws(&world, &handles, &pres, &mut draws).unwrap();
         assert_eq!(draws.capacity(), cap_after_first);
 
-        // Wrong handle count fails cleanly with ENGN-0010.
-        let err = scene
-            .extract_draws(&handles[..2], &pres, &mut draws)
-            .unwrap_err();
+        // Draws follow placement (spawn) order and carry the placement values.
+        for (draw, instance) in draws.iter().zip(scene.instances()) {
+            let expected = pres
+                .extract_draw(
+                    *handles.get(instance.mesh_index).unwrap(),
+                    instance.world_pos,
+                )
+                .with_rotation(instance.rotation)
+                .with_scale(instance.scale)
+                .with_base_color(instance.base_color)
+                .with_shade_weight(instance.shade_weight);
+            assert_eq!(*draw, expected);
+        }
+
+        // A mesh_index without an uploaded handle fails cleanly with ENGN-0010.
+        let err =
+            extract_mesh_draws(&world, handles.get(..2).unwrap(), &pres, &mut draws).unwrap_err();
         assert_eq!(err.kind(), EngineErrorKind::Scene);
+        assert_eq!(err.code(), "ENGN-0010");
+    }
+
+    #[test]
+    fn scene_entities_follow_ecs_lifecycle() {
+        let scene = ProceduralScene::default_scene().unwrap();
+        let mut world = World::new();
+        let entities = scene.spawn_into(&mut world).unwrap();
+        let cam = FreeCamera::new(FreeCameraConfig::default()).unwrap();
+        let pres = cam.sample_presentation(0.0, 16.0 / 9.0).unwrap();
+        let handles = [
+            MeshHandle::from_raw(0, 1),
+            MeshHandle::from_raw(1, 1),
+            MeshHandle::from_raw(2, 1),
+        ];
+
+        // Despawned entities stop drawing; their stale ids are rejected.
+        let [first, second, third, ..] = entities[..] else {
+            panic!("default scene has at least three entities");
+        };
+        world.despawn(second).unwrap();
+        let mut draws = Vec::new();
+        extract_mesh_draws(&world, &handles, &pres, &mut draws).unwrap();
+        assert_eq!(draws.len(), scene.instances().len() - 1);
+        assert!(world.get::<WorldTransform>(second).is_err());
+
+        // Entities missing a component are not drawn.
+        world.remove::<SurfaceTint>(first).unwrap();
+        assert_eq!(
+            mesh_instance_count(&world).unwrap(),
+            scene.instances().len() - 2
+        );
+
+        // Moving an entity changes its camera-relative draw.
+        world.get_mut::<WorldTransform>(third).unwrap().world_pos = WorldPos::new(0.0, 0.0, -9.0);
+        extract_mesh_draws(&world, &handles, &pres, &mut draws).unwrap();
+        let moved = pres.extract_draw(MeshHandle::from_raw(0, 1), WorldPos::new(0.0, 0.0, -9.0));
+        assert!(
+            draws
+                .iter()
+                .any(|draw| draw.camera_relative_position == moved.camera_relative_position)
+        );
+
+        // Entity limits surface as ENGN-0010.
+        let mut limited = World::new();
+        limited.set_entity_limit(3);
+        let err = scene.spawn_into(&mut limited).unwrap_err();
         assert_eq!(err.code(), "ENGN-0010");
     }
 }
