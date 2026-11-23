@@ -1,5 +1,5 @@
 //! `spawn assets cook`: offline import of authored sources into cooked
-//! `.spnasset` files and a `catalog.ron` index (ADR-0015).
+//! `.asset` files and a `catalog.ron` index (ADR-0015).
 //!
 //! For every `.gltf` / `.glb` under the source directory:
 //!
@@ -52,7 +52,7 @@ pub const ASSET_COOKER_VERSION: u32 = 1;
 pub struct AssetCookOptions {
     /// Directory holding the authored sources and their `.meta` sidecars.
     pub source_dir: PathBuf,
-    /// Directory receiving `<id>.spnasset` files and `catalog.ron`.
+    /// Directory receiving `<id>.asset` files and `catalog.ron`.
     pub out_dir: PathBuf,
 }
 

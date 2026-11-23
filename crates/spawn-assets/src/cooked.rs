@@ -28,8 +28,12 @@ pub const COOKED_ASSET_MAGIC: [u8; 8] = *b"SPNASSET";
 /// Current cooked envelope version.
 pub const COOKED_ASSET_VERSION: u32 = 1;
 
-/// File extension of cooked asset files (`<asset-id>.spnasset`).
-pub const COOKED_ASSET_EXTENSION: &str = "spnasset";
+/// File extension of cooked asset files (`<asset-id>.asset`).
+///
+/// Other engines use the same extension (Unity's `.asset` is YAML); such a
+/// file fails the [`COOKED_ASSET_MAGIC`] check with `AST-0002` and is never
+/// interpreted.
+pub const COOKED_ASSET_EXTENSION: &str = "asset";
 
 /// Largest cooked asset file accepted, in bytes.
 pub const MAX_COOKED_ASSET_BYTES: usize = 512 * 1024 * 1024;
@@ -96,7 +100,7 @@ pub struct CookedAssetView<'a> {
     pub payload: &'a [u8],
 }
 
-/// The cooked file name of asset `id` (`<id>.spnasset`).
+/// The cooked file name of asset `id` (`<id>.asset`).
 pub fn cooked_file_name(id: AssetId) -> String {
     format!("{id}.{COOKED_ASSET_EXTENSION}")
 }
@@ -295,7 +299,7 @@ mod tests {
             let header = sample_header(deps);
             let payload: Vec<u8> = (0..37).collect();
             let bytes = encode_cooked_asset(&header, &payload).unwrap();
-            let view = decode_cooked_asset("a.spnasset", &bytes).unwrap();
+            let view = decode_cooked_asset("a.asset", &bytes).unwrap();
             assert_eq!(view.header, header);
             assert_eq!(view.payload, &payload[..]);
             assert_eq!((bytes.len() - payload.len()) % 16, 0);
@@ -307,7 +311,7 @@ mod tests {
         let header = sample_header(1);
         let bytes = encode_cooked_asset(&header, b"payload").unwrap();
         let field_of = |bytes: &[u8]| {
-            decode_cooked_asset("x.spnasset", bytes)
+            decode_cooked_asset("x.asset", bytes)
                 .unwrap_err()
                 .field()
                 .map(ToOwned::to_owned)
@@ -316,6 +320,10 @@ mod tests {
         let mut bad = bytes.clone();
         bad[0] = b'X';
         assert_eq!(field_of(&bad).as_deref(), Some("magic"));
+        // A Unity `.asset` (YAML text) is rejected by its magic, too.
+        let mut foreign = b"%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n".to_vec();
+        foreign.resize(bytes.len(), b' ');
+        assert_eq!(field_of(&foreign).as_deref(), Some("magic"));
         let mut bad = bytes.clone();
         bad[8] = 9;
         assert_eq!(field_of(&bad).as_deref(), Some("version"));
@@ -355,7 +363,7 @@ mod tests {
         let id = AssetId::parse("8c0a3b5e-6f1d-4c2a-9b7e-2d4f6a8c0e12").unwrap();
         assert_eq!(
             cooked_file_name(id),
-            "8c0a3b5e-6f1d-4c2a-9b7e-2d4f6a8c0e12.spnasset"
+            "8c0a3b5e-6f1d-4c2a-9b7e-2d4f6a8c0e12.asset"
         );
     }
 

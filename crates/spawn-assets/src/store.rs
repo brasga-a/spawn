@@ -91,7 +91,7 @@ impl LoadedAsset {
     }
 }
 
-/// Loads cooked assets by ID from `<id>.spnasset` files in a [`ByteSource`].
+/// Loads cooked assets by ID from `<id>.asset` files in a [`ByteSource`].
 ///
 /// Each asset is read and decoded once while resident; later loads of the same
 /// ID return the same handle. Loading is synchronous in this version (async

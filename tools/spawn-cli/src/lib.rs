@@ -4,7 +4,7 @@
 //! (`spawn shaders build`, `ADR-0014`), keeping `spawn-render` and `spawn-engine`
 //! free of runtime or `build.rs` shader compilation (`SPN-INV-083`, `SPN-INV-084`),
 //! and the offline asset cook (`spawn assets cook`, `ADR-0015`): glTF meshes and
-//! their PNG/JPEG base-color textures into versioned `.spnasset` files.
+//! their PNG/JPEG base-color textures into versioned `.asset` files.
 //! Headless by construction (`SPN-INV-009`).
 
 #![forbid(unsafe_code)]
@@ -231,7 +231,7 @@ fn cli_app() -> Command {
                 .arg_required_else_help(true)
                 .subcommand(
                     Command::new("cook")
-                        .about("Import glTF meshes and their textures into cooked .spnasset files")
+                        .about("Import glTF meshes and their textures into cooked .asset files")
                         .arg(
                             Arg::new("source-dir")
                                 .long("source-dir")
@@ -246,7 +246,7 @@ fn cli_app() -> Command {
                                 .value_name("DIR")
                                 .default_value(DEFAULT_ASSET_OUT_DIR)
                                 .value_parser(clap::value_parser!(PathBuf))
-                                .help("Uncommitted output directory for .spnasset files and catalog.ron"),
+                                .help("Uncommitted output directory for .asset files and catalog.ron"),
                         ),
                 ),
         )

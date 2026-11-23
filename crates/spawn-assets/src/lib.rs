@@ -12,7 +12,7 @@
 //! - Cooking cache: [`CacheKey::compute`] over the sources, `.meta` and cooker
 //!   version.
 //! - Cook output index: [`AssetCatalog`].
-//! - Runtime loading: [`AssetStore`] reads `<id>.spnasset` files through a
+//! - Runtime loading: [`AssetStore`] reads `<id>.asset` files through a
 //!   `spawn-io` [`spawn_io::ByteSource`], deduplicates by ID, orders
 //!   dependencies, hands out `Arc` handles and enforces a memory budget.
 //!
