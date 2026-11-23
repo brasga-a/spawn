@@ -854,6 +854,7 @@ mod tests {
     fn normalize_location(report: &str) -> String {
         report
             .lines()
+            .take_while(|line| *line != "backtrace:")
             .map(|line| {
                 if let Some(rest) = line.strip_prefix("  --> ") {
                     let file_only = rest
