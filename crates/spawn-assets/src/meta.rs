@@ -116,7 +116,11 @@ impl AssetMeta {
     /// Serializes this sidecar as pretty RON (ends with a newline).
     #[track_caller]
     pub fn to_ron(&self) -> Result<String, AssetError> {
-        let config = ron::ser::PrettyConfig::new().indentor("    ".to_owned());
+        // `\n` on every OS (the default is the platform newline), so sidecars and
+        // catalogs are byte-identical across machines and cache keys agree.
+        let config = ron::ser::PrettyConfig::new()
+            .indentor("    ".to_owned())
+            .new_line("\n".to_owned());
         let mut text = ron::ser::to_string_pretty(self, config).map_err(|error| {
             AssetError::new(AssetErrorKind::InvalidMeta).with_detail(error.to_string())
         })?;
