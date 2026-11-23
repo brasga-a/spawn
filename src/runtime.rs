@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use spawn_core::{FixedStepClock, Tick};
+use spawn_ecs::World;
 use spawn_input::{InputCommand, InputState};
 use spawn_platform::{
     CursorGrabMode, Event, PhysicalSize, WindowDescriptor, WindowEvent, WindowId,
@@ -30,7 +31,10 @@ use spawn_render::{
 use crate::camera::{CameraInputBindings, FreeCamera, FreeCameraPose, interpolation_alpha};
 use crate::error::{EngineError, EngineErrorKind, SHADER_COOK_HINT};
 use crate::options::{RuntimeOptions, validate_shader_dir_path};
-use crate::scene::{MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralScene};
+use crate::scene::{
+    MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralScene, extract_mesh_draws,
+    mesh_instance_count,
+};
 
 /// Bounded event-wait timeout while presentation is suspended or occluded so
 /// the loop never busy-spins while remaining responsive to wakeup and close.
@@ -558,6 +562,8 @@ pub fn run_session<B: RuntimeBackend>(
     let (mut input, bindings) = CameraInputBindings::build_default_input()?;
     let mut clock = FixedStepClock::new(options.fixed_step);
     let scene = ProceduralScene::default_scene()?;
+    let mut world = World::new();
+    scene.spawn_into(&mut world)?;
 
     let mut platform = backend.create_platform()?;
     let (window, initial_size) = backend.create_window(&mut platform, &window_descriptor)?;
@@ -585,6 +591,7 @@ pub fn run_session<B: RuntimeBackend>(
             &mut renderer,
             &mut gpu_handles,
             &scene,
+            &world,
             &mut clock,
             &mut input,
             &bindings,
@@ -654,6 +661,7 @@ fn init_and_drive_scene<B: RuntimeBackend>(
     renderer: &mut B::Renderer<'_>,
     gpu_handles: &mut SceneGpuHandles,
     scene: &ProceduralScene,
+    world: &World,
     clock: &mut FixedStepClock,
     input: &mut InputState,
     bindings: &CameraInputBindings,
@@ -689,7 +697,7 @@ fn init_and_drive_scene<B: RuntimeBackend>(
 
     backend.on_scene_initialized(
         gpu_handles.meshes.len(),
-        scene.instances().len(),
+        mesh_instance_count(world)?,
         renderer.allocator_stats(),
     );
 
@@ -706,7 +714,7 @@ fn init_and_drive_scene<B: RuntimeBackend>(
         renderer,
         pipeline_handle,
         &gpu_handles.meshes,
-        scene,
+        world,
         clock,
         input,
         bindings,
@@ -756,7 +764,7 @@ fn drive_loop<B: RuntimeBackend>(
     renderer: &mut B::Renderer<'_>,
     pipeline: PipelineHandle,
     mesh_handles: &[MeshHandle],
-    scene: &ProceduralScene,
+    world: &World,
     clock: &mut FixedStepClock,
     input: &mut InputState,
     bindings: &CameraInputBindings,
@@ -797,7 +805,7 @@ fn drive_loop<B: RuntimeBackend>(
     let mut idle = renderer.state() == PresentationState::Suspended;
     let mut exit_reason: Option<ExitReason> = None;
     let mut events = Vec::new();
-    let mut draws = Vec::with_capacity(scene.instances().len());
+    let mut draws = Vec::with_capacity(mesh_instance_count(world)?);
     let mut validation_messages = Vec::new();
 
     loop {
@@ -911,7 +919,7 @@ fn drive_loop<B: RuntimeBackend>(
         if !occluded {
             let alpha = interpolation_alpha(clock);
             let presentation = camera.sample_presentation(alpha, last_valid_aspect)?;
-            scene.extract_draws(mesh_handles, &presentation, &mut draws)?;
+            extract_mesh_draws(world, mesh_handles, &presentation, &mut draws)?;
 
             match renderer.render_meshes(
                 pipeline,

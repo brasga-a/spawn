@@ -29,14 +29,20 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
         edges["spawn-engine"],
         BTreeSet::from([
             "spawn-core".to_owned(),
+            "spawn-ecs".to_owned(),
             "spawn-input".to_owned(),
             "spawn-math".to_owned(),
             "spawn-platform".to_owned(),
             "spawn-render".to_owned(),
         ]),
-        "spawn-engine must depend only on spawn-core, spawn-input, spawn-math, spawn-platform, spawn-render"
+        "spawn-engine must depend only on spawn-core, spawn-ecs, spawn-input, spawn-math, spawn-platform, spawn-render"
     );
     assert!(edges["spawn-math"].is_empty());
+    assert!(
+        edges["spawn-ecs"].is_empty(),
+        "spawn-ecs must depend on no spawn-* crate: {:?}",
+        edges["spawn-ecs"]
+    );
     assert!(edges["spawn-core"].is_empty());
     assert_eq!(
         edges["spawn-render"],
@@ -63,6 +69,7 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
     let engine_tree = run_cargo_tree(&root, &["-p", "spawn-engine", "-e", "normal"])?;
     for required in [
         "spawn-core",
+        "spawn-ecs",
         "spawn-input",
         "spawn-math",
         "spawn-platform",
@@ -117,6 +124,7 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
     for rel in [
         "",
         "crates/spawn-core",
+        "crates/spawn-ecs",
         "crates/spawn-math",
         "crates/spawn-platform",
         "crates/spawn-input",
@@ -174,9 +182,9 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
     let root_agents = fs::read_to_string(root.join("AGENTS.md"))?;
     assert!(
         root_agents.contains(
-            "`spawn-core`, `spawn-input`, `spawn-math`, `spawn-platform` and `spawn-render`"
+            "`spawn-core`, `spawn-ecs`, `spawn-input`, `spawn-math`, `spawn-platform` and `spawn-render`"
         ),
-        "root AGENTS.md must record spawn-engine -> spawn-math dependency edge"
+        "root AGENTS.md must record spawn-engine -> spawn-ecs and spawn-math dependency edges"
     );
     assert!(
         root_agents.contains("`FreeCamera`") && root_agents.contains("`ProceduralScene`"),

@@ -33,7 +33,7 @@ Rules ([ADR-0008](adr/0008-third-party-license-policy.md), root [Workspace](../A
 
 | Crate | License | Kind | Where | Purpose | In use |
 | --- | --- | --- | --- | --- | --- |
-| `proptest` | MIT/Apache-2.0 | test | all crates | Property-based tests | yes (`spawn-math`, `spawn-render`, `spawn-cli`, `spawn-engine` dev-deps) |
+| `proptest` | MIT/Apache-2.0 | test | all crates | Property-based tests | yes (`spawn-math`, `spawn-render`, `spawn-ecs`, `spawn-cli`, `spawn-engine` dev-deps) |
 | `cargo-fuzz` | MIT/Apache-2.0 | test | parsers (packets, RON, glTF, cooked assets, packages) | Fuzzing | yes (`crates/spawn-render/fuzz`, excluded standalone fuzz package) |
 | `arbitrary` | MIT/Apache-2.0 | test | parsers | Structured fuzz inputs | yes (`spawn-render` dev-deps and `crates/spawn-render/fuzz`) |
 | `libfuzzer-sys` | (MIT OR Apache-2.0) AND NCSA (bundled LLVM libFuzzer) | test | `cargo-fuzz` packages only | libFuzzer driver for `cargo-fuzz` targets; NCSA allowed only for this crate in `deny.toml` | yes (`crates/spawn-render/fuzz`, excluded standalone fuzz package) |

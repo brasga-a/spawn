@@ -419,6 +419,9 @@ version = "0.1.0"
 [[package]]
 name = "spawn-ecs"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "spawn-editor"
@@ -431,6 +434,7 @@ dependencies = [
  "insta",
  "proptest",
  "spawn-core",
+ "spawn-ecs",
  "spawn-input",
  "spawn-math",
  "spawn-platform",

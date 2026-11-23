@@ -58,6 +58,7 @@ workspace = true
 
 [dependencies]
 spawn-core = { version = "0.1.0", path = "crates/spawn-core", default-features = false }
+spawn-ecs = { version = "0.1.0", path = "crates/spawn-ecs", default-features = false }
 spawn-input = { version = "0.1.0", path = "crates/spawn-input", default-features = false }
 spawn-math = { version = "0.1.0", path = "crates/spawn-math", default-features = false }
 spawn-platform = { version = "0.1.0", path = "crates/spawn-platform", default-features = false }

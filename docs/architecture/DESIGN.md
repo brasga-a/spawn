@@ -54,7 +54,7 @@ Only `spawn-input -> spawn-core, spawn-platform` (without backend features) and 
 
 ### 3.1 Main loop (ADR-0003)
 
-The root binary owns a poll-driven loop. The single-threaded foundation loop exists in `spawn-engine` (`run_session` over `FixedStepClock`, `spawn-platform`, `spawn-input` and `spawn-render`); ECS system execution and multi-threaded stages remain `PLANNED`:
+The root binary owns a poll-driven loop. The single-threaded foundation loop exists in `spawn-engine` (`run_session` over `FixedStepClock`, `spawn-platform`, `spawn-input` and `spawn-render`; scene objects are `spawn-ecs` entities read by a per-frame query). `spawn-ecs` provides a single-threaded `Schedule`; running ECS systems inside the tick loop and multi-threaded stages remain `PLANNED`:
 
 ```text
 loop {
