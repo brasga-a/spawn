@@ -344,20 +344,39 @@ pub(crate) enum PresentModeKind {
     Other,
 }
 
+/// A chosen presentation mode and whether frames are paced with present wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PresentModeChoice {
+    pub kind: PresentModeKind,
+    /// Wait for the previous frame's presentation before each frame.
+    pub paced: bool,
+}
+
 /// The preferred mode when supported, otherwise FIFO (always supported).
+///
+/// `Paced` needs both Mailbox and `present_wait`: unpaced Mailbox would render
+/// unthrottled, so without present wait it falls back to plain FIFO.
 pub(crate) fn choose_present_mode(
     preference: PresentModePreference,
     supported: &[PresentModeKind],
-) -> PresentModeKind {
-    let wanted = match preference {
-        PresentModePreference::Fifo => PresentModeKind::Fifo,
-        PresentModePreference::Mailbox => PresentModeKind::Mailbox,
-        PresentModePreference::Immediate => PresentModeKind::Immediate,
+    present_wait: bool,
+) -> PresentModeChoice {
+    let (wanted, paced) = match preference {
+        PresentModePreference::Fifo => (PresentModeKind::Fifo, false),
+        PresentModePreference::Mailbox => (PresentModeKind::Mailbox, false),
+        PresentModePreference::Immediate => (PresentModeKind::Immediate, false),
+        PresentModePreference::Paced => (PresentModeKind::Mailbox, true),
     };
-    if supported.contains(&wanted) {
-        wanted
+    if supported.contains(&wanted) && (!paced || present_wait) {
+        PresentModeChoice {
+            kind: wanted,
+            paced,
+        }
     } else {
-        PresentModeKind::Fifo
+        PresentModeChoice {
+            kind: PresentModeKind::Fifo,
+            paced: false,
+        }
     }
 }
 
@@ -556,19 +575,57 @@ mod tests {
     #[test]
     fn present_mode_falls_back_to_fifo() {
         use PresentModeKind as M;
+        let kind = |preference, supported: &[M], present_wait| {
+            choose_present_mode(preference, supported, present_wait).kind
+        };
         let supported = [M::Fifo, M::Mailbox];
         assert_eq!(
-            choose_present_mode(PresentModePreference::Mailbox, &supported),
+            kind(PresentModePreference::Mailbox, &supported, false),
             M::Mailbox
         );
         assert_eq!(
-            choose_present_mode(PresentModePreference::Immediate, &supported),
+            kind(PresentModePreference::Immediate, &supported, true),
             M::Fifo
         );
         assert_eq!(
-            choose_present_mode(PresentModePreference::Fifo, &[M::Fifo, M::Immediate]),
+            kind(PresentModePreference::Fifo, &[M::Fifo, M::Immediate], true),
             M::Fifo
         );
+    }
+
+    #[test]
+    fn paced_needs_mailbox_and_present_wait() {
+        use PresentModeKind as M;
+        let fifo = PresentModeChoice {
+            kind: M::Fifo,
+            paced: false,
+        };
+        assert_eq!(
+            choose_present_mode(PresentModePreference::Paced, &[M::Fifo, M::Mailbox], true),
+            PresentModeChoice {
+                kind: M::Mailbox,
+                paced: true
+            }
+        );
+        // Unpaced Mailbox would run unthrottled: plain FIFO instead.
+        assert_eq!(
+            choose_present_mode(PresentModePreference::Paced, &[M::Fifo, M::Mailbox], false),
+            fifo
+        );
+        assert_eq!(
+            choose_present_mode(PresentModePreference::Paced, &[M::Fifo, M::Immediate], true),
+            fifo
+        );
+        // Only `Paced` ever paces.
+        for preference in [
+            PresentModePreference::Fifo,
+            PresentModePreference::Mailbox,
+            PresentModePreference::Immediate,
+        ] {
+            assert!(
+                !choose_present_mode(preference, &[M::Fifo, M::Mailbox, M::Immediate], true).paced
+            );
+        }
     }
 
     #[test]

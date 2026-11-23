@@ -36,8 +36,11 @@ use crate::scene::{MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralScene};
 /// (`spawn-profiler`, ADR-0009). Times are inclusive; `frame` contains the
 /// others.
 pub mod frame_scopes {
-    /// One whole loop iteration (events, simulation, presentation).
+    /// One whole loop iteration (pacing, events, simulation, presentation).
     pub const FRAME: &str = "frame";
+    /// Waiting for the previous frame to reach the display before sampling
+    /// input (`PresentModePreference::Paced`; near zero otherwise).
+    pub const PACE: &str = "frame.pace";
     /// Pumping and dispatching platform events.
     pub const EVENTS: &str = "frame.events";
     /// Advancing the fixed-step clock and running every due tick.
@@ -45,7 +48,8 @@ pub mod frame_scopes {
     /// Sampling the interpolated camera and building the draw list.
     pub const EXTRACT: &str = "frame.extract";
     /// Recording, submitting and presenting the frame (includes swapchain
-    /// image acquisition, so it absorbs vsync waits under `Fifo`). The
+    /// image acquisition, so it absorbs vsync waits under `Fifo`; under
+    /// `Paced` the wait happens in [`PACE`] instead). The
     /// renderer splits it into `render.wait_slot`, `render.acquire`,
     /// `render.record`, `render.submit`, `render.present` and
     /// `render.recreate`.
@@ -142,6 +146,18 @@ pub trait RenderSurface {
 
     /// Current coarse presentation state.
     fn state(&self) -> PresentationState;
+
+    /// Blocks until the previous frame reached the display when the surface
+    /// paces frames (`PresentModePreference::Paced`); otherwise returns at
+    /// once. The loop calls it before pumping input so the vsync wait comes
+    /// before input sampling and simulation rather than after them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fatal [`EngineError`] (`ENGN-0005`) on device loss.
+    fn pace_frame(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 
     /// Moves queued validation-layer messages into `out`, returning dropped
     /// overflow count.
@@ -822,6 +838,10 @@ fn drive_loop<B: RuntimeBackend>(
 
     loop {
         spawn_profiler::scope!(frame_scopes::FRAME);
+        if !idle && !occluded {
+            spawn_profiler::scope!(frame_scopes::PACE);
+            renderer.pace_frame()?;
+        }
         let events_scope = spawn_profiler::ScopeTimer::start(frame_scopes::EVENTS);
         events.clear();
         let wait_timeout = (idle || occluded).then_some(IDLE_WAIT_TIMEOUT);

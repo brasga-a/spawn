@@ -35,7 +35,8 @@ pub struct RuntimeOptions {
     pub fixed_step: FixedStepConfig,
     /// Linear RGBA clear color presented behind the 3D scene each drawable frame.
     pub clear_color: ClearColor,
-    /// Preferred presentation mode (`Fifo` by default).
+    /// Preferred presentation mode (`SPAWN_PRESENT_MODE`, default `Paced`:
+    /// Mailbox throttled by present wait, falling back to FIFO).
     pub present_mode: PresentModePreference,
     /// Graphics validation-layer policy (`IfAvailable` in debug builds).
     pub validation: Validation,
@@ -62,7 +63,7 @@ impl Default for RuntimeOptions {
             window_size: LogicalSize::new(960, 540),
             fixed_step: FixedStepConfig::default(),
             clear_color: ClearColor::new(0.02, 0.04, 0.08, 1.0),
-            present_mode: PresentModePreference::Fifo,
+            present_mode: PresentModePreference::Paced,
             validation: Validation::default(),
             shader_dir: PathBuf::from(DEFAULT_SHADER_DIR),
             camera: FreeCameraConfig::default(),
@@ -76,18 +77,20 @@ impl Default for RuntimeOptions {
 impl RuntimeOptions {
     /// Reads and validates optional environment overrides
     /// (`SPAWN_SMOKE_SECONDS`, `SPAWN_SMOKE_GRAB`, `SPAWN_SHADER_DIR`,
-    /// `SPAWN_LOG`) onto [`Self::default`].
+    /// `SPAWN_LOG`, `SPAWN_PRESENT_MODE`) onto [`Self::default`].
     ///
     /// # Errors
     ///
     /// Returns [`EngineErrorKind::InvalidOption`] (`ENGN-0001`) if any
     /// environment variable is non-UTF-8, empty, malformed, non-finite,
-    /// negative, or names an unknown cursor grab mode or log level.
+    /// negative, or names an unknown cursor grab mode, log level or present
+    /// mode.
     pub fn from_env() -> Result<Self, EngineError> {
         let smoke_seconds = read_optional_env("SPAWN_SMOKE_SECONDS")?;
         let smoke_grab = read_optional_env("SPAWN_SMOKE_GRAB")?;
         let shader_dir = read_optional_env("SPAWN_SHADER_DIR")?;
         let log_level = read_optional_env("SPAWN_LOG")?;
+        let present_mode = read_optional_env("SPAWN_PRESENT_MODE")?;
         let mut options = Self::from_env_values_with_shader_dir(
             smoke_seconds.as_deref(),
             smoke_grab.as_deref(),
@@ -95,6 +98,9 @@ impl RuntimeOptions {
         )?;
         if let Some(raw) = log_level {
             options.log_level = parse_log_level(&raw)?;
+        }
+        if let Some(raw) = present_mode {
+            options.present_mode = parse_present_mode(&raw)?;
         }
         Ok(options)
     }
@@ -269,6 +275,22 @@ pub(crate) fn parse_log_level(raw: &str) -> Result<Level, EngineError> {
     })
 }
 
+/// Parses `SPAWN_PRESENT_MODE` (`paced`, `fifo`, `mailbox` or `immediate`,
+/// any case).
+pub(crate) fn parse_present_mode(raw: &str) -> Result<PresentModePreference, EngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paced" => Ok(PresentModePreference::Paced),
+        "fifo" => Ok(PresentModePreference::Fifo),
+        "mailbox" => Ok(PresentModePreference::Mailbox),
+        "immediate" => Ok(PresentModePreference::Immediate),
+        _ => Err(
+            EngineError::new(EngineErrorKind::InvalidOption).with_detail(format!(
+                "SPAWN_PRESENT_MODE={raw:?} is invalid; expected `paced`, `fifo`, `mailbox`, or `immediate`"
+            )),
+        ),
+    }
+}
+
 fn parse_shader_dir(raw: &str) -> Result<PathBuf, EngineError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.contains('\0') {
@@ -294,6 +316,37 @@ mod tests {
         let report = err.to_string();
         assert!(report.contains("SPAWN_LOG=\"verbose\""), "{report}");
         assert!(report.contains("PROF-0002"), "{report}");
+    }
+
+    #[test]
+    fn parses_spawn_present_modes_and_rejects_unknown_names() {
+        assert_eq!(
+            RuntimeOptions::default().present_mode,
+            PresentModePreference::Paced
+        );
+        assert_eq!(
+            parse_present_mode("fifo").unwrap(),
+            PresentModePreference::Fifo
+        );
+        assert_eq!(
+            parse_present_mode(" Mailbox ").unwrap(),
+            PresentModePreference::Mailbox
+        );
+        assert_eq!(
+            parse_present_mode("IMMEDIATE").unwrap(),
+            PresentModePreference::Immediate
+        );
+        assert_eq!(
+            parse_present_mode("paced").unwrap(),
+            PresentModePreference::Paced
+        );
+
+        let err = parse_present_mode("vsync").unwrap_err();
+        assert_eq!(err.code(), "ENGN-0001");
+        assert!(
+            err.to_string().contains("SPAWN_PRESENT_MODE=\"vsync\""),
+            "{err}"
+        );
     }
 
     #[test]

@@ -98,6 +98,11 @@ mod linux {
             Renderer::state(self)
         }
 
+        fn pace_frame(&mut self) -> Result<(), EngineError> {
+            Renderer::pace_frame(self)
+                .map_err(|err| map_render_error("waiting for the previous present", err))
+        }
+
         fn drain_validation_messages(&mut self, out: &mut Vec<ValidationMessage>) -> u64 {
             Renderer::drain_validation_messages(self, out)
         }
@@ -384,7 +389,10 @@ mod linux {
                     info.api_version.0, info.api_version.1, info.api_version.2
                 ),
                 driver = ?info.driver,
-                validation = info.validation_enabled
+                validation = info.validation_enabled,
+                present_mode = ?descriptor.present_mode,
+                paced = renderer.is_paced(),
+                present_wait = info.present_wait
             );
             Ok(renderer)
         }

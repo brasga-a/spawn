@@ -287,6 +287,31 @@ impl<'window> Renderer<'window> {
             .render_offscreen_meshes(target, pipeline, clear_color, view, draws)
     }
 
+    /// Under [`PresentModePreference::Paced`](crate::PresentModePreference::Paced),
+    /// blocks until the previously presented frame reached the display (at
+    /// most 50 ms, so hidden windows keep running); otherwise returns at once.
+    ///
+    /// Every frame paces itself, so calling this is optional. Calling it at the
+    /// top of the frame, before sampling input, moves the vsync wait ahead of
+    /// input and simulation so they run as late as possible (lower latency).
+    /// A frame waits at most once however often this is called.
+    ///
+    /// # Errors
+    ///
+    /// `REND-0005` [`DeviceLost`](RenderErrorKind::DeviceLost) or `REND-0004`
+    /// [`VulkanCallFailed`](RenderErrorKind::VulkanCallFailed); both stop the
+    /// renderer. Timeouts and outdated or lost surfaces are not errors.
+    pub fn pace_frame(&mut self) -> Result<(), RenderError> {
+        self.backend.pace_frame()
+    }
+
+    /// Whether the active swapchain paces frames with `VK_KHR_present_wait`
+    /// (Mailbox presentation). `false` under FIFO fallback, other present
+    /// modes, or while no swapchain exists.
+    pub fn is_paced(&self) -> bool {
+        self.backend.is_paced()
+    }
+
     /// Current presentation state.
     pub fn state(&self) -> PresentationState {
         self.backend.state()
