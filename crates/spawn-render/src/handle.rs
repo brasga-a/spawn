@@ -103,6 +103,12 @@ define_render_handle!(
     "MeshHandle"
 );
 
+define_render_handle!(
+    /// Generational handle referencing an uploaded sampled 2D texture and its descriptor set.
+    TextureHandle,
+    "TextureHandle"
+);
+
 pub(crate) trait HandleType: Copy {
     const KIND: &'static str;
     fn from_raw_pool(raw: RawHandle) -> Self;
@@ -140,6 +146,16 @@ impl HandleType for OffscreenTargetHandle {
 }
 
 impl HandleType for MeshHandle {
+    const KIND: &'static str = Self::KIND_LABEL;
+    fn from_raw_pool(raw: RawHandle) -> Self {
+        Self::from_pool(raw)
+    }
+    fn into_raw_pool(self) -> RawHandle {
+        self.raw()
+    }
+}
+
+impl HandleType for TextureHandle {
     const KIND: &'static str = Self::KIND_LABEL;
     fn from_raw_pool(raw: RawHandle) -> Self {
         Self::from_pool(raw)

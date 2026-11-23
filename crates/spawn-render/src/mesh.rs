@@ -14,8 +14,11 @@
 use spawn_math::{Mat3, Mat4, Quat, Transform, Vec3, Vec4, WorldPos, camera_relative_f32};
 
 use crate::error::{RenderError, RenderErrorKind};
-use crate::handle::MeshHandle;
-use crate::shader::{PushConstantRange, ShaderStageFlags, VertexFormat, VertexInputAttribute};
+use crate::handle::{MeshHandle, TextureHandle};
+use crate::shader::{
+    DescriptorBinding, DescriptorKind, PushConstantRange, ShaderStageFlags, VertexFormat,
+    VertexInputAttribute,
+};
 
 /// Byte stride of [`MeshVertex`] (`3 + 3 + 4` IEEE `f32` scalars = `40` bytes).
 pub const MESH_VERTEX_STRIDE: u32 = 40;
@@ -39,6 +42,29 @@ pub const MAX_MESH_VERTICES: usize = 4 * 1024 * 1024;
 
 /// Upper sanity cap on `u32` indices per static mesh upload (`16,777,216` indices = `64 MiB`; `SPN-INV-034`).
 pub const MAX_MESH_INDICES: usize = 16 * 1024 * 1024;
+
+/// Byte stride of [`TexturedMeshVertex`] (`3 + 3 + 2 + 4` IEEE `f32` scalars = `48` bytes).
+pub const TEXTURED_MESH_VERTEX_STRIDE: u32 = 48;
+
+/// Canonical vertex input attribute layout of [`TexturedMeshVertex`] matching
+/// `shaders/mesh_textured.slang`.
+pub const TEXTURED_MESH_VERTEX_ATTRIBUTES: [VertexInputAttribute; 4] = [
+    VertexInputAttribute::new(0, VertexFormat::Float32x3),
+    VertexInputAttribute::new(1, VertexFormat::Float32x3),
+    VertexInputAttribute::new(2, VertexFormat::Float32x2),
+    VertexInputAttribute::new(3, VertexFormat::Float32x4),
+];
+
+/// Descriptor layout of `shaders/mesh_textured.slang`: one combined image
+/// sampler (`Sampler2D base_color_texture`) at set `0`, binding `0`, read by the
+/// fragment stage. The only descriptor layout pipelines may declare.
+pub const TEXTURED_MESH_DESCRIPTOR_BINDINGS: [DescriptorBinding; 1] = [DescriptorBinding {
+    set: 0,
+    binding: 0,
+    kind: DescriptorKind::CombinedImageSampler,
+    count: 1,
+    stages: ShaderStageFlags::FRAGMENT,
+}];
 
 /// Single 3D mesh vertex (`40` bytes: local position, local normal, linear RGBA color)
 /// matching `VertexInput` in `shaders/mesh_3d.slang`.
@@ -97,96 +123,186 @@ impl<'a> MeshDescriptor<'a> {
     /// (`SPN-INV-034`). Returns `(vertex_bytes, index_bytes)` on success.
     #[track_caller]
     pub fn validate(&self) -> Result<(u64, u64), RenderError> {
-        if self.vertices.is_empty() {
-            return Err(
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "mesh `{}`: vertex slice cannot be empty",
-                    self.label
-                )),
-            );
-        }
-        if self.vertices.len() > MAX_MESH_VERTICES {
-            return Err(
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "mesh `{}`: vertex count {} exceeds maximum {MAX_MESH_VERTICES}",
-                    self.label,
-                    self.vertices.len()
-                )),
-            );
-        }
-        let vertex_count_u32 = u32::try_from(self.vertices.len()).map_err(|_| {
-            RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                .with_detail(format!("mesh `{}`: vertex count overflows u32", self.label))
-        })?;
-
-        if self.indices.is_empty() {
-            return Err(
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "mesh `{}`: index slice cannot be empty",
-                    self.label
-                )),
-            );
-        }
-        if !self.indices.len().is_multiple_of(3) {
-            return Err(
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "mesh `{}`: TRIANGLE_LIST index count {} is not a multiple of 3",
-                    self.label,
-                    self.indices.len()
-                )),
-            );
-        }
-        if self.indices.len() > MAX_MESH_INDICES {
-            return Err(
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "mesh `{}`: index count {} exceeds maximum {MAX_MESH_INDICES}",
-                    self.label,
-                    self.indices.len()
-                )),
-            );
-        }
-        let _index_count_u32 = u32::try_from(self.indices.len()).map_err(|_| {
-            RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                .with_detail(format!("mesh `{}`: index count overflows u32", self.label))
-        })?;
-
-        for (v_idx, vertex) in self.vertices.iter().enumerate() {
-            if !vertex.is_finite() {
-                return Err(RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                    .with_detail(format!(
-                        "mesh `{}`: vertex[{v_idx}] contains NaN or infinite component",
-                        self.label
-                    )));
-            }
-        }
-
-        for (i_pos, &index) in self.indices.iter().enumerate() {
-            if index >= vertex_count_u32 {
-                return Err(RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                    .with_detail(format!(
-                        "mesh `{}`: indices[{i_pos}] = {index} is out of bounds for {} vertices",
-                        self.label, vertex_count_u32
-                    )));
-            }
-        }
-
-        let vertex_bytes = u64::try_from(self.vertices.len())
-            .ok()
-            .and_then(|n| n.checked_mul(u64::from(MESH_VERTEX_STRIDE)))
-            .ok_or_else(|| {
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                    .with_detail(format!("mesh `{}`: vertex byte size overflow", self.label))
-            })?;
-        let index_bytes = u64::try_from(self.indices.len())
-            .ok()
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| {
-                RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
-                    .with_detail(format!("mesh `{}`: index byte size overflow", self.label))
-            })?;
-
-        Ok((vertex_bytes, index_bytes))
+        validate_indexed_mesh(
+            self.label,
+            self.vertices,
+            self.indices,
+            MESH_VERTEX_STRIDE,
+            MeshVertex::is_finite,
+        )
     }
+}
+
+/// Single textured 3D mesh vertex (`48` bytes: local position, local normal,
+/// texture coordinate, linear RGBA color) matching `VertexInput` in
+/// `shaders/mesh_textured.slang`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TexturedMeshVertex {
+    /// Local-space 3D position (`location 0`, `R32G32B32_SFLOAT`, byte offset `0`).
+    pub position: Vec3,
+    /// Local-space surface normal (`location 1`, `R32G32B32_SFLOAT`, byte offset `12`).
+    pub normal: Vec3,
+    /// Texture coordinate, `(0, 0)` at the top-left texel (`location 2`,
+    /// `R32G32_SFLOAT`, byte offset `24`).
+    pub uv: [f32; 2],
+    /// Linear RGBA vertex color (`location 3`, `R32G32B32A32_SFLOAT`, byte offset `32`).
+    pub color: Vec4,
+}
+
+impl TexturedMeshVertex {
+    /// Creates a textured 3D mesh vertex.
+    #[inline]
+    pub const fn new(position: Vec3, normal: Vec3, uv: [f32; 2], color: Vec4) -> Self {
+        Self {
+            position,
+            normal,
+            uv,
+            color,
+        }
+    }
+
+    /// Returns `true` when every component is finite.
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.position.is_finite()
+            && self.normal.is_finite()
+            && self.uv.iter().all(|c| c.is_finite())
+            && self.color.is_finite()
+    }
+}
+
+/// CPU-side indexed `TRIANGLE_LIST` textured mesh upload descriptor (`u32` indices).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TexturedMeshDescriptor<'a> {
+    /// Debug label attached via `VK_EXT_debug_utils` (`spawn.mesh.<label>.{vb,ib}`).
+    pub label: &'a str,
+    /// Non-empty vertex slice (`1..=MAX_MESH_VERTICES`, all finite).
+    pub vertices: &'a [TexturedMeshVertex],
+    /// Non-empty triangle index slice (`len % 3 == 0`, `3..=MAX_MESH_INDICES`, each `< vertices.len()`).
+    pub indices: &'a [u32],
+}
+
+impl<'a> TexturedMeshDescriptor<'a> {
+    /// Creates an indexed textured 3D mesh upload descriptor.
+    pub const fn new(
+        label: &'a str,
+        vertices: &'a [TexturedMeshVertex],
+        indices: &'a [u32],
+    ) -> Self {
+        Self {
+            label,
+            vertices,
+            indices,
+        }
+    }
+
+    /// Same checks as [`MeshDescriptor::validate`] for the `48`-byte vertex layout.
+    #[track_caller]
+    pub fn validate(&self) -> Result<(u64, u64), RenderError> {
+        validate_indexed_mesh(
+            self.label,
+            self.vertices,
+            self.indices,
+            TEXTURED_MESH_VERTEX_STRIDE,
+            TexturedMeshVertex::is_finite,
+        )
+    }
+}
+
+/// `REND-0014` for mesh `label`, located at the caller of the public
+/// validator (a closure would report this file instead).
+#[track_caller]
+fn invalid_mesh(label: &str, detail: String) -> RenderError {
+    RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
+        .with_detail(format!("mesh `{label}`: {detail}"))
+}
+
+/// Shared pre-upload validation of indexed `TRIANGLE_LIST` meshes
+/// (`SPN-INV-034`); returns `(vertex_bytes, index_bytes)`.
+#[track_caller]
+fn validate_indexed_mesh<V>(
+    label: &str,
+    vertices: &[V],
+    indices: &[u32],
+    stride: u32,
+    is_finite: fn(&V) -> bool,
+) -> Result<(u64, u64), RenderError> {
+    if vertices.is_empty() {
+        return Err(invalid_mesh(
+            label,
+            "vertex slice cannot be empty".to_owned(),
+        ));
+    }
+    if vertices.len() > MAX_MESH_VERTICES {
+        return Err(invalid_mesh(
+            label,
+            format!(
+                "vertex count {} exceeds maximum {MAX_MESH_VERTICES}",
+                vertices.len()
+            ),
+        ));
+    }
+    let vertex_count_u32 = u32::try_from(vertices.len())
+        .map_err(|_| invalid_mesh(label, "vertex count overflows u32".to_owned()))?;
+
+    if indices.is_empty() {
+        return Err(invalid_mesh(
+            label,
+            "index slice cannot be empty".to_owned(),
+        ));
+    }
+    if !indices.len().is_multiple_of(3) {
+        return Err(invalid_mesh(
+            label,
+            format!(
+                "TRIANGLE_LIST index count {} is not a multiple of 3",
+                indices.len()
+            ),
+        ));
+    }
+    if indices.len() > MAX_MESH_INDICES {
+        return Err(invalid_mesh(
+            label,
+            format!(
+                "index count {} exceeds maximum {MAX_MESH_INDICES}",
+                indices.len()
+            ),
+        ));
+    }
+    let _index_count_u32 = u32::try_from(indices.len())
+        .map_err(|_| invalid_mesh(label, "index count overflows u32".to_owned()))?;
+
+    for (v_idx, vertex) in vertices.iter().enumerate() {
+        if !is_finite(vertex) {
+            return Err(invalid_mesh(
+                label,
+                format!("vertex[{v_idx}] contains NaN or infinite component"),
+            ));
+        }
+    }
+
+    for (i_pos, &index) in indices.iter().enumerate() {
+        if index >= vertex_count_u32 {
+            return Err(invalid_mesh(
+                label,
+                format!(
+                    "indices[{i_pos}] = {index} is out of bounds for {vertex_count_u32} vertices"
+                ),
+            ));
+        }
+    }
+
+    let vertex_bytes = u64::try_from(vertices.len())
+        .ok()
+        .and_then(|n| n.checked_mul(u64::from(stride)))
+        .ok_or_else(|| invalid_mesh(label, "vertex byte size overflow".to_owned()))?;
+    let index_bytes = u64::try_from(indices.len())
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| invalid_mesh(label, "index byte size overflow".to_owned()))?;
+
+    Ok((vertex_bytes, index_bytes))
 }
 
 /// Camera-relative presentation view (`SPN-INV-052`, `SPN-INV-053`).
@@ -239,6 +355,12 @@ pub struct MeshDraw {
     /// Blend between deterministic flat unlit color (`0.0`) and directional
     /// shading (`1.0` by default), clamped to `0.0..=1.0`.
     pub shade_weight: f32,
+    /// Base color texture sampled by textured pipelines (`None` by default;
+    /// required by textured pipelines, rejected by untextured ones).
+    pub texture: Option<TextureHandle>,
+    /// `(first_index, index_count)` sub-range of the mesh's index buffer to
+    /// draw (`None` draws every index), for meshes with several submeshes.
+    pub index_range: Option<(u32, u32)>,
 }
 
 impl MeshDraw {
@@ -252,6 +374,8 @@ impl MeshDraw {
             scale: Vec3::ONE,
             base_color: Vec4::ONE,
             shade_weight: 1.0,
+            texture: None,
+            index_range: None,
         }
     }
 
@@ -306,6 +430,22 @@ impl MeshDraw {
     #[inline]
     pub const fn with_shade_weight(mut self, shade_weight: f32) -> Self {
         self.shade_weight = shade_weight;
+        self
+    }
+
+    /// Sets the base color texture sampled by textured pipelines.
+    #[must_use]
+    #[inline]
+    pub const fn with_texture(mut self, texture: TextureHandle) -> Self {
+        self.texture = Some(texture);
+        self
+    }
+
+    /// Draws only `index_count` indices starting at `first_index`.
+    #[must_use]
+    #[inline]
+    pub const fn with_index_range(mut self, first_index: u32, index_count: u32) -> Self {
+        self.index_range = Some((first_index, index_count));
         self
     }
 

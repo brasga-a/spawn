@@ -23,7 +23,8 @@ use spawn_cli::{
 };
 use spawn_render::{
     CookedShader, DescriptorBinding, DescriptorKind, PipelineLayoutDesc, PushConstantRange,
-    RUNTIME_DESCRIPTOR_COUNT, ShaderLayoutExpectation, ShaderStage, ShaderStageFlags, VertexFormat,
+    RUNTIME_DESCRIPTOR_COUNT, ShaderLayoutExpectation, ShaderStage, ShaderStageFlags,
+    TEXTURED_MESH_DESCRIPTOR_BINDINGS, TEXTURED_MESH_VERTEX_ATTRIBUTES, VertexFormat,
     VertexInputAttribute, validate_graphics_pipeline_shaders,
 };
 
@@ -877,7 +878,8 @@ fn run_live_slangc_verification() -> TestResult {
         slangc_path: None,
     })?;
     assert_eq!(report.compiler_version, SLANGC_VERSION);
-    assert_eq!(report.artifacts.len(), 4);
+    // triangle, mesh_3d and mesh_textured: one vertex and one fragment entry each.
+    assert_eq!(report.artifacts.len(), 6);
 
     let tri_vs = CookedShader::decode(&fs::read(out_dir.join("triangle.vs_main.spnshdr"))?)?;
     let tri_fs = CookedShader::decode(&fs::read(out_dir.join("triangle.fs_main.spnshdr"))?)?;
@@ -904,6 +906,22 @@ fn run_live_slangc_verification() -> TestResult {
             ],
             push_constants: PushConstantRange::new(128, ShaderStageFlags::VERTEX),
             descriptor_bindings: &[],
+        },
+    )?;
+
+    // ADR-0015 textured mesh: 48-byte vertex (uv at location 2) and the
+    // `(set 0, binding 0)` fragment combined image sampler `spawn-render` binds.
+    let textured_vs =
+        CookedShader::decode(&fs::read(out_dir.join("mesh_textured.vs_main.spnshdr"))?)?;
+    let textured_fs =
+        CookedShader::decode(&fs::read(out_dir.join("mesh_textured.fs_main.spnshdr"))?)?;
+    validate_graphics_pipeline_shaders(
+        &textured_vs,
+        &textured_fs,
+        &PipelineLayoutDesc {
+            vertex_inputs: &TEXTURED_MESH_VERTEX_ATTRIBUTES,
+            push_constants: PushConstantRange::new(128, ShaderStageFlags::VERTEX),
+            descriptor_bindings: &TEXTURED_MESH_DESCRIPTOR_BINDINGS,
         },
     )?;
 
@@ -1294,7 +1312,6 @@ fn f3d_t13_shader_toolchain_headless_tree_build_rs_and_uncommitted_spv_audit() {
         "x11rb",
         "spawn-platform",
         "spawn-input",
-        "serde_json",
         "tempfile",
         "thiserror",
         "anyhow",
@@ -1303,6 +1320,39 @@ fn f3d_t13_shader_toolchain_headless_tree_build_rs_and_uncommitted_spv_audit() {
             !crate_names.contains(forbidden),
             "`spawn-cli` normal dependency tree must not contain `{forbidden}`:\n{tree}"
         );
+    }
+
+    // `serde_json` is not approved for direct use; it may only arrive as the
+    // JSON layer of the approved `gltf` crate (ADR-0015).
+    let inverse = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .env("CARGO_TERM_COLOR", "never")
+        .args([
+            "tree",
+            "--color",
+            "never",
+            "-p",
+            "spawn-cli",
+            "-e",
+            "normal",
+            "-i",
+            "serde_json",
+            "--depth",
+            "1",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    if inverse.status.success() {
+        let dependents = String::from_utf8(inverse.stdout).unwrap();
+        for line in dependents.lines().skip(1) {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            assert!(
+                matches!(name, "gltf" | "gltf-json"),
+                "`serde_json` may only be pulled by `gltf`, but `{name}` depends on it:\n{dependents}"
+            );
+        }
     }
 
     // 2. Zero `build.rs` files invoking `slangc` (`SPN-INV-084`).

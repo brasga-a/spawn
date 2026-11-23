@@ -8,8 +8,11 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::allocator::{GpuAllocatorStats, GpuMemoryBudget};
 use crate::error::{RenderError, RenderErrorKind};
-use crate::handle::{MeshHandle, OffscreenTargetHandle, PipelineHandle, ShaderHandle};
-use crate::mesh::{CameraRelativeView, MeshDescriptor, MeshDraw};
+use crate::handle::{
+    MeshHandle, OffscreenTargetHandle, PipelineHandle, ShaderHandle, TextureHandle,
+};
+use crate::mesh::{CameraRelativeView, MeshDescriptor, MeshDraw, TexturedMeshDescriptor};
+use crate::texture::TextureDescriptor;
 use crate::types::{
     ClearColor, FrameOutcome, GraphicsPipelineDescriptor, OffscreenReadback, PresentationState,
     RendererDescriptor, RendererInfo, SurfaceSize, ValidationMessage,
@@ -190,6 +193,39 @@ impl<'window> Renderer<'window> {
         descriptor: &MeshDescriptor<'_>,
     ) -> Result<MeshHandle, RenderError> {
         self.backend.upload_mesh(descriptor)
+    }
+
+    /// Same as [`Renderer::upload_mesh`] for the `48`-byte [`crate::TexturedMeshVertex`]
+    /// layout drawn by pipelines created with
+    /// [`GraphicsPipelineDescriptor::new_textured_mesh_3d`].
+    #[track_caller]
+    pub fn upload_textured_mesh(
+        &mut self,
+        descriptor: &TexturedMeshDescriptor<'_>,
+    ) -> Result<MeshHandle, RenderError> {
+        self.backend.upload_textured_mesh(descriptor)
+    }
+
+    /// Validates `descriptor` (`REND-0014` on a bad extent, level count or data
+    /// size) and format support (`REND-0015`, e.g. BC7 without
+    /// `textureCompressionBC`), copies its mip chain into a `DEVICE_LOCAL`
+    /// sampled image via `vkCmdCopyBufferToImage2` + `synchronization2`, and
+    /// returns a generational [`TextureHandle`] for [`MeshDraw::with_texture`].
+    ///
+    /// Sampling uses one linear, repeating, trilinear sampler.
+    #[track_caller]
+    pub fn upload_texture(
+        &mut self,
+        descriptor: &TextureDescriptor<'_>,
+    ) -> Result<TextureHandle, RenderError> {
+        self.backend.upload_texture(descriptor)
+    }
+
+    /// Releases an uploaded texture (`REND-0013` on stale or forged handles),
+    /// retiring its image and descriptor set on the timeline semaphore.
+    #[track_caller]
+    pub fn destroy_texture(&mut self, handle: TextureHandle) -> Result<(), RenderError> {
+        self.backend.destroy_texture(handle)
     }
 
     /// Releases an uploaded 3D mesh (`REND-0013` on stale or forged handles),

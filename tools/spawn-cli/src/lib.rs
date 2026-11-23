@@ -1,12 +1,15 @@
 //! `spawn-cli`: command-line development tooling for Spawn (`ADR-0014`, `ADR-0015`).
 //!
-//! Currently implements offline Slang → Vulkan 1.3 SPIR-V + reflection shader
-//! cooking (`spawn shaders build`, `ADR-0014`), keeping `spawn-render` and
-//! `spawn-engine` free of runtime or `build.rs` shader compilation (`SPN-INV-083`,
-//! `SPN-INV-084`). Headless by construction (`SPN-INV-009`).
+//! Implements offline Slang → Vulkan 1.3 SPIR-V + reflection shader cooking
+//! (`spawn shaders build`, `ADR-0014`), keeping `spawn-render` and `spawn-engine`
+//! free of runtime or `build.rs` shader compilation (`SPN-INV-083`, `SPN-INV-084`),
+//! and the offline asset cook (`spawn assets cook`, `ADR-0015`): glTF meshes and
+//! their PNG/JPEG base-color textures into versioned `.asset` files.
+//! Headless by construction (`SPN-INV-009`).
 
 #![forbid(unsafe_code)]
 
+mod assets;
 mod error;
 mod reflect;
 mod shaders;
@@ -18,6 +21,10 @@ use std::path::PathBuf;
 
 use clap::{Arg, Command, error::ErrorKind as ClapErrorKind};
 
+pub use assets::{
+    ASSET_COOKER_VERSION, AssetCookOptions, AssetCookReport, CookedAssetRecord,
+    DEFAULT_ASSET_OUT_DIR, DEFAULT_ASSET_SOURCE_DIR, cook_assets,
+};
 pub use error::{CliError, CliErrorKind};
 pub use shaders::{
     COOKED_SHADER_EXTENSION, CookedArtifactRecord, DEFAULT_SHADER_OUT_DIR,
@@ -33,6 +40,8 @@ pub enum CliCommand {
     PrintInfo(String),
     /// Execute `spawn shaders build` with the parsed options.
     ShadersBuild(ShaderBuildOptions),
+    /// Execute `spawn assets cook` with the parsed options.
+    AssetsCook(AssetCookOptions),
 }
 
 /// Parses raw command-line arguments (`argv`, including `argv[0]`) into a [`CliCommand`].
@@ -80,9 +89,28 @@ where
                 .with_field("subcommand")
                 .with_detail("expected `spawn shaders build`")),
         },
+        Some(("assets", assets_sub)) => match assets_sub.subcommand() {
+            Some(("cook", cook_sub)) => {
+                let source_dir = cook_sub
+                    .get_one::<PathBuf>("source-dir")
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_ASSET_SOURCE_DIR));
+                let out_dir = cook_sub
+                    .get_one::<PathBuf>("out")
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_ASSET_OUT_DIR));
+                Ok(CliCommand::AssetsCook(AssetCookOptions {
+                    source_dir,
+                    out_dir,
+                }))
+            }
+            _ => Err(CliError::new(CliErrorKind::InvalidArguments)
+                .with_field("subcommand")
+                .with_detail("expected `spawn assets cook`")),
+        },
         _ => Err(CliError::new(CliErrorKind::InvalidArguments)
             .with_field("subcommand")
-            .with_detail("missing subcommand (expected `shaders build`)")),
+            .with_detail("missing subcommand (expected `shaders build` or `assets cook`)")),
     }
 }
 
@@ -115,6 +143,39 @@ where
                 "spawn shaders build: {} artifact(s) cooked with slangc {}",
                 report.artifacts.len(),
                 report.compiler_version
+            );
+            Ok(())
+        }
+        CliCommand::AssetsCook(options) => {
+            let report = cook_assets(&options)?;
+            for meta in &report.created_meta {
+                let _ = writeln!(stdout, "created {meta} (commit it with its source)");
+            }
+            for warning in &report.warnings {
+                let _ = writeln!(stdout, "warning: {warning}");
+            }
+            let mut cooked = 0;
+            for asset in &report.assets {
+                let state = if asset.cooked {
+                    cooked += 1;
+                    "cooked"
+                } else {
+                    "up to date"
+                };
+                let _ = writeln!(
+                    stdout,
+                    "{state} [{}] {}::{} -> {}",
+                    asset.kind.as_str(),
+                    asset.source,
+                    asset.name,
+                    asset.output_path.display()
+                );
+            }
+            let _ = writeln!(
+                stdout,
+                "spawn assets cook: {} asset(s), {cooked} cooked, catalog {}",
+                report.assets.len(),
+                report.catalog_path.display()
             );
             Ok(())
         }
@@ -160,6 +221,32 @@ fn cli_app() -> Command {
                                 .value_name("PATH")
                                 .value_parser(clap::value_parser!(PathBuf))
                                 .help("Explicit path to pinned slangc executable (overrides SLANGC and PATH)"),
+                        ),
+                ),
+        )
+        .subcommand(
+            Command::new("assets")
+                .about("Offline asset pipeline commands (ADR-0015)")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("cook")
+                        .about("Import glTF meshes and their textures into cooked .asset files")
+                        .arg(
+                            Arg::new("source-dir")
+                                .long("source-dir")
+                                .value_name("DIR")
+                                .default_value(DEFAULT_ASSET_SOURCE_DIR)
+                                .value_parser(clap::value_parser!(PathBuf))
+                                .help("Directory containing authored assets and their .meta sidecars"),
+                        )
+                        .arg(
+                            Arg::new("out")
+                                .long("out")
+                                .value_name("DIR")
+                                .default_value(DEFAULT_ASSET_OUT_DIR)
+                                .value_parser(clap::value_parser!(PathBuf))
+                                .help("Uncommitted output directory for .asset files and catalog.ron"),
                         ),
                 ),
         )

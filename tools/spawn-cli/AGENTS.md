@@ -10,7 +10,7 @@ Command-line tooling for development workflows: offline shader compilation (`EXI
 
 - Offline Slang → Vulkan 1.3 SPIR-V (`spirv_1_6`, column-major matrices) + reflection shader cooking (`spawn shaders build`, [ADR-0014](../../docs/adr/0014-shader-toolchain.md)) (`EXISTS`).
 - Project scaffolding, build/run orchestration, and project validation commands (`PLANNED`).
-- Asset and data validation/import commands that invoke `spawn-assets`, `spawn-scene`, and related crates headlessly (`PLANNED`).
+- Offline asset import/cook (`spawn assets cook`, [ADR-0015](../../docs/adr/0015-asset-pipeline.md)): glTF 2.0 static meshes and their PNG/JPEG base-color textures into `spawn-assets` cooked files (`EXISTS`); FBX (ufbx), EXR/HDR, normal/ORM textures, tangents, skinning, animation, data validation commands and `spawn-scene` import (`PLANNED`).
 - Exit codes and machine-readable output suitable for CI.
 
 ## Non-Responsibilities
@@ -20,7 +20,7 @@ Command-line tooling for development workflows: offline shader compilation (`EXI
 
 ## Architectural Boundaries
 
-- Depends on engine crates, never the reverse. Must not be depended on by engine crates. Headless: must not require `spawn-platform` windowing or `spawn-render` GPU backends (`vulkan` feature); depends on headless `spawn-render` (`default-features = false`) for shared shader/format contracts (`SPN-INV-009`).
+- Depends on engine crates, never the reverse. Must not be depended on by engine crates. Headless: must not require `spawn-platform` windowing or `spawn-render` GPU backends (`vulkan` feature); depends on headless `spawn-render` (`default-features = false`) for shared shader, texture and mesh payload contracts, and on `spawn-assets`, `spawn-io` and `spawn-math` for the asset envelope, sources and transforms (`SPN-INV-009`).
 - Any capability shared with the editor or MCP server belongs in an engine crate or a deliberately agreed shared layer, not copy-pasted between tools.
 
 ## Public API Guidelines
@@ -49,17 +49,18 @@ Command-line tooling for development workflows: offline shader compilation (`EXI
 
 ## Current Implementation Status
 
-`EXISTS` (Milestone 2 Phase 2: offline shader build command); project scaffolding, asset/glTF/texture cooking, and hot-reload file watching are `PLANNED`.
+`EXISTS` (Milestone 2 Phase 2: offline shader build command; ADR-0015 first version: glTF/texture asset cook); project scaffolding and hot-reload file watching are `PLANNED`.
 
-**Binary target:** `[[bin]] name = "spawn"` (`src/main.rs`), invoked as `spawn shaders build` or `cargo run -p spawn-cli -- shaders build` (`--source-dir` / `--manifest`, default `shaders`; `--out`, default `target/shaders`; optional `--slangc`, overriding `SLANGC` and `PATH`).
+**Binary target:** `[[bin]] name = "spawn"` (`src/main.rs`), invoked as `spawn shaders build` or `cargo run -p spawn-cli -- shaders build` (`--source-dir` / `--manifest`, default `shaders`; `--out`, default `target/shaders`; optional `--slangc`, overriding `SLANGC` and `PATH`) and `spawn assets cook` (`--source-dir`, default `assets`; `--out`, default `target/assets`).
 
-**Dependencies:** `clap` 4.6 (builder API, no proc-macros), `rspirv` 0.13, and `spawn-render` (`default-features = false`, pulling zero GPU or windowing backends); dev-dependencies `insta` and `proptest`.
+**Dependencies:** `clap` 4.6 (builder API, no proc-macros), `rspirv` 0.13, `gltf` 1.4 (`names`; no `import`, so no `image`/`base64`/`urlencoding`; it pulls `serde_json` as its JSON layer, the only route by which `serde_json` may enter this tree), `png` 0.18, `zune-jpeg` 0.5 (`std`), `intel_tex_2` 0.5 (prebuilt ISPC BC7 kernels; `build.rs` links the C++ runtime its archive needs and compiles nothing), `spawn-assets`, `spawn-io`, `spawn-math` and `spawn-render` (all `default-features = false`, pulling zero GPU or windowing backends); dev-dependencies `insta` and `proptest`.
 
 | Item | Module | Notes |
 | --- | --- | --- |
 | `SLANGC_VERSION`, `COOKED_SHADER_EXTENSION` | `shaders` | Pinned `2026.22` (`Apache-2.0 WITH LLVM-exception`); `.spnshdr` uncommitted output |
 | `SlangCompiler`, `ProcessSlangCompiler`, `SlangCompileRequest` | `shaders` | Injectable compiler seam; invokes `slangc -target spirv -profile spirv_1_6 -matrix-layout-column-major -fvk-use-entrypoint-name` (never `-fvk-invert-y`) |
 | `ShaderBuildOptions`, `ShaderBuildReport`, `CookedArtifactRecord`, `build_shaders`, `build_shaders_with_compiler`, `verify_slangc_version` | `shaders` | Verifies `slangc` version, scans `.slang` `[shader("...")]` entry points, extracts SPIR-V reflection via `rspirv`, validates and emits `.spnshdr` bundles |
+| `AssetCookOptions`, `AssetCookReport`, `CookedAssetRecord`, `cook_assets`, `ASSET_COOKER_VERSION`, `DEFAULT_ASSET_SOURCE_DIR`, `DEFAULT_ASSET_OUT_DIR` | `assets` | Every `.gltf`/`.glb` under the source dir: read or create its `.meta` sidecar (new IDs from hashed path, clock and PID), import the default scene (node transforms baked, mirrored nodes keep CCW winding, missing normals generated smooth, `TEXCOORD_n` of the base-color texture, `COLOR_0`, one submesh per triangle primitive, other modes skipped with a warning), compute the `CacheKey` over the glTF, every referenced file, the `.meta` text and `ASSET_COOKER_VERSION`, skip when every output's header already carries it, else decode PNG/JPEG (JPEG warns), build an sRGB-correct box-filter mip chain, encode BC7 (`intel_tex_2`, padded to whole blocks) or RGBA8, and write `<id>.asset` files (texture IDs `derive`d from the mesh ID and image index; the mesh's dependencies are its texture slots) atomically, then `catalog.ron`. Buffers and images resolve through `spawn-io` (`data:` base64 URIs or relative paths that must stay inside the source root); every accessor offset, stride and count is checked against the bytes present |
 | `CliCommand`, `parse_cli_args`, `run_cli` | `lib` | CLI parser and command dispatcher; hides `clap` types from public API |
 | `CliError`, `CliErrorKind` | `error` | Pointer-sized, located (`#[track_caller]`), naming file, field, detail, cause chain, and optional backtrace (`ADR-0009`, `SPN-INV-081`) |
 
@@ -73,8 +74,10 @@ Command-line tooling for development workflows: offline shader compilation (`EXI
 | `CLI-0004` | `InvalidShaderSource` | 1 | Unreadable or malformed `.slang` file or `[shader("...")]` attribute |
 | `CLI-0005` | `ShaderCompilationFailed` | 1 | `slangc` exited nonzero; forwards file/line compiler diagnostics |
 | `CLI-0006` | `ShaderReflectionFailed` | 1 | SPIR-V reflection extraction, layout validation, or artifact write failed |
+| `CLI-0007` | `InvalidAssetSource` | 1 | Unreadable or malformed glTF, buffer, image or `.meta` sidecar (names file, field and reason) |
+| `CLI-0008` | `AssetCookFailed` | 1 | Encoding or writing a cooked asset, sidecar or catalog failed |
 
-**Tests:** 5 unit tests (`error`, `slang_scan`) plus 5 headless integration/audit tests (`F3D-T06` mock cook, SPIR-V array-of-matrices/stride/signed-constant/duplicate-entry-point edge cases, version/flag/diagnostic/`insta` snapshot/subprocess exit codes, auto-detected live `slangc` cook, and `F3D-T13` headless tree/`build.rs`/uncommitted-`.spv` audit) and 1 opt-in `--ignored` live `slangc` test.
+**Tests:** unit tests (`error`, `slang_scan`, `assets`: URI/base64, PNG/JPEG decode, sRGB mips, BC7/RGBA8 payloads, glTF/GLB import, cooking cache, mirrored winding, located errors for malformed sources, `proptest` never-panics on corrupted GLB and arbitrary bytes), `tests/asset_cook.rs` (CLI cook then `AssetStore` load with texture dependencies, cache hit) plus 5 headless integration/audit tests (`F3D-T06` mock cook, SPIR-V array-of-matrices/stride/signed-constant/duplicate-entry-point edge cases, version/flag/diagnostic/`insta` snapshot/subprocess exit codes, auto-detected live `slangc` cook, and `F3D-T13` headless tree/`build.rs`/uncommitted-`.spv` audit, where `serde_json` is allowed only as a dependency of `gltf`) and 1 opt-in `--ignored` live `slangc` test.
 
 ## Agent Instructions
 

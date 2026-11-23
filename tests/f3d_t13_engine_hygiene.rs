@@ -44,8 +44,19 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
     );
     assert_eq!(
         edges["spawn-cli"],
-        BTreeSet::from(["spawn-render".to_owned()])
+        BTreeSet::from([
+            "spawn-assets".to_owned(),
+            "spawn-io".to_owned(),
+            "spawn-math".to_owned(),
+            "spawn-render".to_owned(),
+        ])
     );
+    // ADR-0015: the runtime asset crate builds on byte sources only.
+    assert_eq!(
+        edges["spawn-assets"],
+        BTreeSet::from(["spawn-io".to_owned()])
+    );
+    assert!(edges["spawn-io"].is_empty());
     graph::assert_acyclic(edges);
 
     // 2. `cargo metadata --no-deps` and `cargo tree -p spawn-engine -e normal`
@@ -121,7 +132,8 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
         "crates/spawn-platform",
         "crates/spawn-input",
         "crates/spawn-render",
-        "tools/spawn-cli",
+        "crates/spawn-io",
+        "crates/spawn-assets",
     ] {
         let build_rs = if rel.is_empty() {
             root.join("build.rs")
@@ -133,6 +145,18 @@ fn f3d_t13_spawn_engine_boundaries_safety_genre_neutrality_and_doc_sync()
             "unexpected build.rs at {}",
             build_rs.display()
         );
+    }
+    // `spawn-cli` has one link-only script (the C++ runtime that `intel_tex_2`'s
+    // prebuilt archive needs); it must never run a process or compile code.
+    let cli_build_rs = root.join("tools/spawn-cli/build.rs");
+    if cli_build_rs.exists() {
+        let script = std::fs::read_to_string(&cli_build_rs)?;
+        for token in ["Command", "slangc", "cc::", "spawn("] {
+            assert!(
+                !script.contains(token),
+                "tools/spawn-cli/build.rs must only emit link directives, found `{token}`"
+            );
+        }
     }
 
     let ls_files = Command::new("git")

@@ -6,6 +6,7 @@ use std::ffi::CString;
 use ash::vk;
 
 use crate::error::{RenderError, RenderErrorKind};
+use crate::mesh::TEXTURED_MESH_DESCRIPTOR_BINDINGS;
 use crate::shader::{
     CookedShader, PipelineLayoutDesc, PushConstantRange, ShaderStageFlags, VertexFormat,
     validate_graphics_pipeline_shaders,
@@ -63,9 +64,14 @@ pub(crate) struct CompiledPipeline {
     pub vertex_stride: u32,
     pub push_constants: PushConstantRange,
     pub push_stage_flags: vk::ShaderStageFlags,
+    /// Whether the layout binds the texture descriptor set at set 0
+    /// (`TEXTURED_MESH_DESCRIPTOR_BINDINGS`).
+    pub textured: bool,
 }
 
 impl CompiledPipeline {
+    /// `texture_set_layout` is the renderer-wide texture descriptor-set layout,
+    /// used when `descriptor` declares `TEXTURED_MESH_DESCRIPTOR_BINDINGS`.
     #[track_caller]
     pub(crate) fn create(
         device: &DeviceOwner,
@@ -73,6 +79,7 @@ impl CompiledPipeline {
         fs: &mut LoadedShader,
         descriptor: &GraphicsPipelineDescriptor<'_>,
         color_format: vk::Format,
+        texture_set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, RenderError> {
         // 1. Validate pipeline descriptor limits and invariants before touching Vulkan.
         if descriptor.vertex_inputs.is_empty() && descriptor.vertex_stride != 0 {
@@ -117,10 +124,13 @@ impl CompiledPipeline {
                 )),
             );
         }
-        if !descriptor.descriptor_bindings.is_empty() {
+        let textured = !descriptor.descriptor_bindings.is_empty();
+        if textured && descriptor.descriptor_bindings != TEXTURED_MESH_DESCRIPTOR_BINDINGS {
             return Err(RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
                 .with_detail(format!(
-                    "pipeline `{}` declares {} descriptor binding(s); descriptor-set layouts are not yet enabled in Phase 3",
+                    "pipeline `{}` declares {} descriptor binding(s); the only supported descriptor \
+                     layout is `TEXTURED_MESH_DESCRIPTOR_BINDINGS` (set 0, binding 0, fragment \
+                     combined image sampler)",
                     descriptor.label,
                     descriptor.descriptor_bindings.len()
                 )));
@@ -200,9 +210,14 @@ impl CompiledPipeline {
                     .size(descriptor.push_constants.size),
             ]
         };
-        let layout_info =
-            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
-        // SAFETY: `device.device` is valid and `push_ranges` is validated `<= max_push_constants_size`.
+        let set_layouts = [texture_set_layout];
+        let used_set_layouts: &[vk::DescriptorSetLayout] =
+            if textured { &set_layouts } else { &[] };
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(used_set_layouts)
+            .push_constant_ranges(&push_ranges);
+        // SAFETY: `device.device` is valid, `push_ranges` is validated `<= max_push_constants_size`,
+        // and `texture_set_layout` (used only when textured) belongs to `device`.
         let layout = unsafe { device.device.create_pipeline_layout(&layout_info, None) }
             .map_err(|result| vk_error("vkCreatePipelineLayout", result))?;
         device.name_str(
@@ -324,6 +339,7 @@ impl CompiledPipeline {
             vertex_stride: descriptor.vertex_stride,
             push_constants: descriptor.push_constants,
             push_stage_flags,
+            textured,
         })
     }
 }

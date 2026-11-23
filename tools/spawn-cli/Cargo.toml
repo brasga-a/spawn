@@ -14,8 +14,17 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["std", "help", "usage", "error-context", "suggestions"] }
+# `names` only: no `import` (which would pull `image`, `base64` and
+# `urlencoding`); the cooker resolves buffers and images itself through `spawn-io`.
+gltf = { workspace = true, features = ["names"] }
+intel_tex_2 = { workspace = true }
+png = { workspace = true }
 rspirv = { workspace = true }
+spawn-assets = { version = "0.1.0", path = "../../crates/spawn-assets", default-features = false }
+spawn-io = { version = "0.1.0", path = "../../crates/spawn-io", default-features = false }
+spawn-math = { version = "0.1.0", path = "../../crates/spawn-math", default-features = false }
 spawn-render = { version = "0.1.0", path = "../../crates/spawn-render", default-features = false }
+zune-jpeg = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 insta = { workspace = true }

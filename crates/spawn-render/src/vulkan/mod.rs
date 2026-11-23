@@ -2,12 +2,13 @@
 //!
 //! Ownership and destruction order (fields of [`VulkanRenderer`]):
 //!
-//! 1. user-created resources (offscreen targets, uploaded 3D meshes, graphics
-//!    pipelines, shader modules), swapchain-matched `D32_SFLOAT` depth image,
-//!    frames (command pools, acquire semaphores, timeline), swapchain (views,
-//!    present semaphores), and the in-house GPU block allocator (`VkDeviceMemory`
-//!    blocks): destroyed explicitly in [`VulkanRenderer::teardown`] / `Drop`
-//!    after `vkDeviceWaitIdle`;
+//! 1. user-created resources (offscreen targets, uploaded 3D meshes, sampled
+//!    textures and their descriptor sets, graphics pipelines, shader modules),
+//!    swapchain-matched `D32_SFLOAT` depth image, frames (command pools, acquire
+//!    semaphores, timeline), swapchain (views, present semaphores), the in-house
+//!    GPU block allocator (`VkDeviceMemory` blocks), and the shared texture
+//!    sampler, descriptor pool and set layout: destroyed explicitly in
+//!    [`VulkanRenderer::teardown`] / `Drop` after `vkDeviceWaitIdle`;
 //! 2. the logical device (`DeviceOwner`);
 //! 3. the presentation surface (`SurfaceOwner`);
 //! 4. the instance and validation messenger (`InstanceOwner`).
@@ -23,6 +24,7 @@ mod mesh;
 mod pipeline;
 mod surface;
 mod swapchain;
+mod texture;
 
 use std::time::Duration;
 
@@ -33,14 +35,17 @@ use crate::depth::{DepthAttachmentController, DepthPlan};
 use crate::error::{RenderError, RenderErrorKind};
 use crate::handle::{
     GenerationalPool, MeshHandle, OffscreenTargetHandle, PipelineHandle, ShaderHandle,
+    TextureHandle,
 };
 use crate::mesh::{
     CameraRelativeView, MESH_PUSH_CONSTANT_BYTES, MESH_VERTEX_STRIDE, MeshDescriptor, MeshDraw,
+    TEXTURED_MESH_VERTEX_STRIDE, TexturedMeshDescriptor,
 };
 use crate::presentation::{
     AcquireStatus, FramePlan, PresentStatus, PresentationController, StopReason,
 };
 use crate::shader::CookedShader;
+use crate::texture::TextureDescriptor;
 use crate::types::{
     ClearColor, FrameOutcome, GraphicsPipelineDescriptor, OffscreenReadback, PipelineTarget,
     PresentModePreference, PresentationState, RendererDescriptor, RendererInfo, SurfaceSize,
@@ -50,11 +55,15 @@ use device::DeviceOwner;
 use frame::{Frames, OffscreenPassTarget, PassDraw, SwapchainPassTarget};
 use instance::InstanceOwner;
 use memory::{VulkanBuffer, VulkanImage, VulkanMemoryAllocator};
-use mesh::{PreparedMeshDraw, UploadedMesh, prepare_mesh_draws_into, prepare_mesh_staging_upload};
+use mesh::{
+    MeshPipelineKind, PreparedMeshDraw, StagedMeshUpload, UploadedMesh, prepare_mesh_draws_into,
+    prepare_mesh_staging_upload, prepare_textured_mesh_staging_upload,
+};
 use pipeline::{CompiledPipeline, LoadedShader, OffscreenTarget};
 use surface::SurfaceOwner;
 pub(crate) use surface::SurfaceSource;
 use swapchain::{Swapchain, SwapchainBuild, query_chosen_surface_format};
+use texture::{TextureBindings, UploadedTexture, prepare_texture_staging_upload};
 
 /// Longest a frame waits for a swapchain image. Short, so a hidden window
 /// whose compositor holds every image keeps the caller's loop responsive; a
@@ -112,6 +121,16 @@ enum PendingPassDraw {
     },
 }
 
+/// Pipeline facts a mesh draw list is validated and recorded against.
+#[derive(Clone, Copy)]
+struct MeshPipelineInfo {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    push_stage_flags: vk::ShaderStageFlags,
+    color_format: vk::Format,
+    kind: MeshPipelineKind,
+}
+
 impl PendingPassDraw {
     fn into_pass_draw(self, prepared_draws: &[PreparedMeshDraw]) -> PassDraw<'_> {
         match self {
@@ -154,9 +173,11 @@ pub(crate) struct VulkanRenderer {
     prepared_draws: Vec<PreparedMeshDraw>,
     offscreen_targets: GenerationalPool<OffscreenTargetHandle, OffscreenTarget>,
     meshes: GenerationalPool<MeshHandle, UploadedMesh>,
+    textures: GenerationalPool<TextureHandle, UploadedTexture>,
     pipelines: GenerationalPool<PipelineHandle, CompiledPipeline>,
     shaders: GenerationalPool<ShaderHandle, LoadedShader>,
     swapchain_depth: Option<VulkanImage>,
+    texture_bindings: TextureBindings,
     frames: Frames,
     swapchain: Option<Swapchain>,
     allocator: VulkanMemoryAllocator,
@@ -179,7 +200,14 @@ impl VulkanRenderer {
         let (device, info) = DeviceOwner::new(&instance, &surface)?;
         let surface_format = query_chosen_surface_format(&device, &surface)?;
         let allocator = VulkanMemoryAllocator::new(budget, device.buffer_image_granularity)?;
-        let frames = Frames::new(&device, device.queue_family)?;
+        let mut texture_bindings = TextureBindings::new(&device)?;
+        let frames = match Frames::new(&device, device.queue_family) {
+            Ok(frames) => frames,
+            Err(error) => {
+                texture_bindings.destroy(&device);
+                return Err(error);
+            }
+        };
         let mut renderer = Self {
             controller: PresentationController::new(size),
             depth_controller: DepthAttachmentController::new(),
@@ -192,9 +220,11 @@ impl VulkanRenderer {
             prepared_draws: Vec::new(),
             offscreen_targets: GenerationalPool::new(),
             meshes: GenerationalPool::new(),
+            textures: GenerationalPool::new(),
             pipelines: GenerationalPool::new(),
             shaders: GenerationalPool::new(),
             swapchain_depth: None,
+            texture_bindings,
             frames,
             swapchain: None,
             allocator,
@@ -351,6 +381,7 @@ impl VulkanRenderer {
                 fs_slot,
                 descriptor,
                 color_format,
+                self.texture_bindings.set_layout,
             )
         };
         if let Ok(vs_slot) = self.shaders.get_mut(descriptor.vertex_shader) {
@@ -460,18 +491,42 @@ impl VulkanRenderer {
         descriptor: &MeshDescriptor<'_>,
     ) -> Result<MeshHandle, RenderError> {
         self.ensure_not_stopped()?;
+        self.reclaim_completed();
+        let staged = prepare_mesh_staging_upload(&self.device, &mut self.allocator, descriptor)
+            .map_err(|err| self.fatal_if_device_lost(err))?;
+        self.submit_staged_mesh(staged)
+    }
+
+    /// Same as [`VulkanRenderer::upload_mesh`] for the `48`-byte textured layout.
+    #[track_caller]
+    pub(crate) fn upload_textured_mesh(
+        &mut self,
+        descriptor: &TexturedMeshDescriptor<'_>,
+    ) -> Result<MeshHandle, RenderError> {
+        self.ensure_not_stopped()?;
+        self.reclaim_completed();
+        let staged =
+            prepare_textured_mesh_staging_upload(&self.device, &mut self.allocator, descriptor)
+                .map_err(|err| self.fatal_if_device_lost(err))?;
+        self.submit_staged_mesh(staged)
+    }
+
+    fn reclaim_completed(&mut self) {
         if let Ok(completed) = self.frames.completed_timeline(&self.device) {
             self.allocator.reclaim_completed(&self.device, completed);
         }
-        let staged = prepare_mesh_staging_upload(&self.device, &mut self.allocator, descriptor)
-            .map_err(|err| {
-                if err.kind() == RenderErrorKind::DeviceLost {
-                    self.fatal(err)
-                } else {
-                    err
-                }
-            })?;
+    }
 
+    fn fatal_if_device_lost(&mut self, err: RenderError) -> RenderError {
+        if err.kind() == RenderErrorKind::DeviceLost {
+            self.fatal(err)
+        } else {
+            err
+        }
+    }
+
+    #[track_caller]
+    fn submit_staged_mesh(&mut self, staged: StagedMeshUpload) -> Result<MeshHandle, RenderError> {
         let submit_res = self.frames.execute_mesh_staging_upload(
             &self.device,
             staged.staging_buffer.handle,
@@ -549,6 +604,109 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Validates `descriptor` (`REND-0014`) and format support (`REND-0015`),
+    /// copies the mip chain through a staging buffer into a `DEVICE_LOCAL`
+    /// optimal-tiling image (`vkCmdCopyBufferToImage2` + `synchronization2`),
+    /// allocates its descriptor set, and returns a generational [`TextureHandle`].
+    #[track_caller]
+    pub(crate) fn upload_texture(
+        &mut self,
+        descriptor: &TextureDescriptor<'_>,
+    ) -> Result<TextureHandle, RenderError> {
+        self.ensure_not_stopped()?;
+        self.reclaim_completed();
+        let staged = prepare_texture_staging_upload(&self.device, &mut self.allocator, descriptor)
+            .map_err(|err| self.fatal_if_device_lost(err))?;
+
+        let descriptor_set = match self.texture_bindings.allocate_set(
+            &self.device,
+            staged.image.view,
+            &format!("spawn.texture.{}.set", descriptor.label),
+        ) {
+            Ok(set) => set,
+            Err(error) => {
+                let _ = self
+                    .allocator
+                    .retire_image(&self.device, staged.image, u64::MAX, 0);
+                let _ =
+                    self.allocator
+                        .retire_buffer(&self.device, staged.staging_buffer, u64::MAX, 0);
+                return Err(self.fatal_if_device_lost(error));
+            }
+        };
+
+        let submit_res = self.frames.execute_texture_staging_upload(
+            &self.device,
+            staged.staging_buffer.handle,
+            staged.image.image,
+            staged.mip_level_count,
+            &staged.levels,
+        );
+        let upload_timeline = match submit_res {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = self.device.wait_idle();
+                self.allocator.retire_descriptor_set(
+                    &self.device,
+                    self.texture_bindings.pool,
+                    descriptor_set,
+                    u64::MAX,
+                    0,
+                );
+                let _ = self
+                    .allocator
+                    .retire_image(&self.device, staged.image, u64::MAX, 0);
+                let _ =
+                    self.allocator
+                        .retire_buffer(&self.device, staged.staging_buffer, u64::MAX, 0);
+                return Err(self.fatal(error));
+            }
+        };
+
+        let completed = self.frames.completed_timeline(&self.device).unwrap_or(0);
+        let _ = self.allocator.retire_buffer(
+            &self.device,
+            staged.staging_buffer,
+            completed,
+            upload_timeline,
+        );
+        match self.textures.try_insert(UploadedTexture {
+            image: staged.image,
+            descriptor_set,
+        }) {
+            Ok(handle) => Ok(handle),
+            Err((texture, error)) => {
+                self.retire_texture(texture, completed, upload_timeline);
+                Err(error)
+            }
+        }
+    }
+
+    /// Destroys a resident texture (`REND-0013` if stale or forged), retiring
+    /// its image and descriptor set on the timeline semaphore.
+    #[track_caller]
+    pub(crate) fn destroy_texture(&mut self, handle: TextureHandle) -> Result<(), RenderError> {
+        self.ensure_not_stopped()?;
+        let texture = self.textures.remove(handle)?;
+        let completed = self.frames.completed_timeline(&self.device).unwrap_or(0);
+        let last_sub = self.frames.last_submitted();
+        self.retire_texture(texture, completed, last_sub);
+        Ok(())
+    }
+
+    fn retire_texture(&mut self, texture: UploadedTexture, completed: u64, last_used: u64) {
+        self.allocator.retire_descriptor_set(
+            &self.device,
+            self.texture_bindings.pool,
+            texture.descriptor_set,
+            completed,
+            last_used,
+        );
+        let _ = self
+            .allocator
+            .retire_image(&self.device, texture.image, completed, last_used);
+    }
+
     /// Clears the next swapchain image to `color` (and its `D32_SFLOAT` depth to `0.0`)
     /// and presents it.
     pub(crate) fn render_clear(&mut self, color: ClearColor) -> Result<FrameOutcome, RenderError> {
@@ -603,17 +761,24 @@ impl VulkanRenderer {
         draws: &[MeshDraw],
     ) -> Result<FrameOutcome, RenderError> {
         self.ensure_not_stopped()?;
-        let (vk_pipeline, vk_layout, push_stage_flags, expected_format) =
+        let info =
             self.validate_mesh_pipeline(pipeline, PipelineTarget::Swapchain, "render_meshes")?;
-        prepare_mesh_draws_into(&self.meshes, &mut self.prepared_draws, view, draws)?;
+        prepare_mesh_draws_into(
+            &self.meshes,
+            &self.textures,
+            info.kind,
+            &mut self.prepared_draws,
+            view,
+            draws,
+        )?;
         self.render_swapchain_internal(
             clear_color,
             PendingPassDraw::PreparedIndexedMeshes {
-                pipeline: vk_pipeline,
-                layout: vk_layout,
-                push_stage_flags,
+                pipeline: info.pipeline,
+                layout: info.layout,
+                push_stage_flags: info.push_stage_flags,
             },
-            Some(expected_format),
+            Some(info.color_format),
         )
     }
 
@@ -665,19 +830,26 @@ impl VulkanRenderer {
         draws: &[MeshDraw],
     ) -> Result<OffscreenReadback, RenderError> {
         self.ensure_not_stopped()?;
-        let (vk_pipeline, vk_layout, push_stage_flags, _) = self.validate_mesh_pipeline(
+        let info = self.validate_mesh_pipeline(
             pipeline,
             PipelineTarget::OffscreenRgba8Unorm,
             "render_offscreen_meshes",
         )?;
-        prepare_mesh_draws_into(&self.meshes, &mut self.prepared_draws, view, draws)?;
+        prepare_mesh_draws_into(
+            &self.meshes,
+            &self.textures,
+            info.kind,
+            &mut self.prepared_draws,
+            view,
+            draws,
+        )?;
         self.execute_offscreen_pass(
             target,
             clear_color,
             PendingPassDraw::PreparedIndexedMeshes {
-                pipeline: vk_pipeline,
-                layout: vk_layout,
-                push_stage_flags,
+                pipeline: info.pipeline,
+                layout: info.layout,
+                push_stage_flags: info.push_stage_flags,
             },
         )
     }
@@ -688,15 +860,7 @@ impl VulkanRenderer {
         pipeline: PipelineHandle,
         expected_target: PipelineTarget,
         caller: &'static str,
-    ) -> Result<
-        (
-            vk::Pipeline,
-            vk::PipelineLayout,
-            vk::ShaderStageFlags,
-            vk::Format,
-        ),
-        RenderError,
-    > {
+    ) -> Result<MeshPipelineInfo, RenderError> {
         let compiled = self.pipelines.get(pipeline)?;
         if compiled.target != expected_target {
             return Err(
@@ -705,23 +869,33 @@ impl VulkanRenderer {
                 )),
             );
         }
-        if compiled.vertex_stride != MESH_VERTEX_STRIDE
+        let expected_stride = if compiled.textured {
+            TEXTURED_MESH_VERTEX_STRIDE
+        } else {
+            MESH_VERTEX_STRIDE
+        };
+        if compiled.vertex_stride != expected_stride
             || compiled.push_constants.size != MESH_PUSH_CONSTANT_BYTES
         {
             return Err(
                 RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
-                    "{caller} requires a 3D mesh pipeline (`vertex_stride == {MESH_VERTEX_STRIDE}`, \
+                    "{caller} requires a 3D mesh pipeline (`vertex_stride == {MESH_VERTEX_STRIDE}`, or \
+                     {TEXTURED_MESH_VERTEX_STRIDE} with texture bindings, and \
                      `push_constants.size == {MESH_PUSH_CONSTANT_BYTES}`), got stride {} and push_constants {}",
                     compiled.vertex_stride, compiled.push_constants.size
                 )),
             );
         }
-        Ok((
-            compiled.pipeline,
-            compiled.layout,
-            compiled.push_stage_flags,
-            compiled.color_format,
-        ))
+        Ok(MeshPipelineInfo {
+            pipeline: compiled.pipeline,
+            layout: compiled.layout,
+            push_stage_flags: compiled.push_stage_flags,
+            color_format: compiled.color_format,
+            kind: MeshPipelineKind {
+                vertex_stride: compiled.vertex_stride,
+                textured: compiled.textured,
+            },
+        })
     }
 
     #[track_caller]
@@ -1193,6 +1367,9 @@ impl VulkanRenderer {
                 .allocator
                 .retire_buffer(&self.device, mesh.vertex_buffer, u64::MAX, 0);
         }
+        for texture in self.textures.drain_all() {
+            self.retire_texture(texture, u64::MAX, 0);
+        }
         for compiled in self.pipelines.drain_all() {
             self.allocator.retire_pipeline(
                 &self.device,
@@ -1214,6 +1391,8 @@ impl VulkanRenderer {
             swapchain.destroy(&self.device);
         }
         let _leaked = self.allocator.shutdown(&self.device);
+        // After `shutdown`, which frees any descriptor sets still retired into the pool.
+        self.texture_bindings.destroy(&self.device);
     }
 }
 
@@ -1267,6 +1446,11 @@ mod tests {
 #[cfg(test)]
 mod gpu_tests {
     use super::*;
+
+    const UNTEXTURED: MeshPipelineKind = MeshPipelineKind {
+        vertex_stride: MESH_VERTEX_STRIDE,
+        textured: false,
+    };
     use crate::types::Validation;
 
     const IGNORE: &str = "needs a Vulkan 1.3 GPU with VK_EXT_headless_surface";
@@ -1581,6 +1765,8 @@ mod gpu_tests {
 
         prepare_mesh_draws_into(
             &renderer.meshes,
+            &renderer.textures,
+            UNTEXTURED,
             &mut renderer.prepared_draws,
             &view,
             &draws,
@@ -1593,6 +1779,8 @@ mod gpu_tests {
         for count in [1_usize, 4, 2, 4] {
             prepare_mesh_draws_into(
                 &renderer.meshes,
+                &renderer.textures,
+                UNTEXTURED,
                 &mut renderer.prepared_draws,
                 &view,
                 &draws[..count],

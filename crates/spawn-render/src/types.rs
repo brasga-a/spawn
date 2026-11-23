@@ -221,6 +221,9 @@ pub struct RendererInfo {
     /// Whether Khronos synchronization validation (`VK_EXT_validation_features`)
     /// is active alongside the validation layer.
     pub sync_validation_enabled: bool,
+    /// Whether BC texture compression (`textureCompressionBC`) is enabled, so
+    /// `TextureFormat::Bc7*` textures can be uploaded.
+    pub texture_compression_bc: bool,
 }
 
 /// Color target family a graphics pipeline renders into.
@@ -319,6 +322,24 @@ impl<'a> GraphicsPipelineDescriptor<'a> {
                 &crate::mesh::MESH_VERTEX_ATTRIBUTES,
             )
             .with_push_constants(crate::mesh::MESH_PUSH_CONSTANT_RANGE)
+    }
+
+    /// Creates a graphics pipeline descriptor preconfigured for
+    /// `shaders/mesh_textured.slang` (`48`-byte [`crate::TexturedMeshVertex`]
+    /// binding at locations `0..=3`, `128`-byte camera-relative `VERTEX` push
+    /// constants, and [`crate::TEXTURED_MESH_DESCRIPTOR_BINDINGS`]).
+    pub const fn new_textured_mesh_3d(
+        label: &'a str,
+        vertex_shader: ShaderHandle,
+        fragment_shader: ShaderHandle,
+    ) -> Self {
+        Self::new(label, vertex_shader, fragment_shader)
+            .with_vertex_inputs(
+                crate::mesh::TEXTURED_MESH_VERTEX_STRIDE,
+                &crate::mesh::TEXTURED_MESH_VERTEX_ATTRIBUTES,
+            )
+            .with_push_constants(crate::mesh::MESH_PUSH_CONSTANT_RANGE)
+            .with_descriptor_bindings(&crate::mesh::TEXTURED_MESH_DESCRIPTOR_BINDINGS)
     }
 
     /// Sets the target color attachment family (`Swapchain` or `OffscreenRgba8Unorm`).

@@ -6,13 +6,15 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::allocator::MemoryDomain;
 use crate::error::{RenderError, RenderErrorKind};
-use crate::handle::{GenerationalPool, MeshHandle};
+use crate::handle::{GenerationalPool, MeshHandle, TextureHandle};
 use crate::mesh::{
     CameraRelativeView, MESH_PUSH_CONSTANT_BYTES, MESH_VERTEX_STRIDE, MeshDescriptor, MeshDraw,
-    MeshVertex, PackedMeshPushConstants,
+    MeshVertex, PackedMeshPushConstants, TEXTURED_MESH_VERTEX_STRIDE, TexturedMeshDescriptor,
+    TexturedMeshVertex,
 };
 use crate::vulkan::device::DeviceOwner;
 use crate::vulkan::memory::{VulkanBuffer, VulkanMemoryAllocator};
+use crate::vulkan::texture::UploadedTexture;
 
 /// Private POD mirror of [`MeshVertex`] (`40` bytes; `bytemuck` stays strictly
 /// inside `src/vulkan/` per `SPN-INV-011`).
@@ -32,6 +34,31 @@ impl GpuMeshVertex {
         Self {
             position: v.position.to_array(),
             normal: v.normal.to_array(),
+            color: v.color.to_array(),
+        }
+    }
+}
+
+/// Private POD mirror of [`TexturedMeshVertex`] (`48` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct GpuTexturedMeshVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+const _: () =
+    assert!(std::mem::size_of::<GpuTexturedMeshVertex>() == TEXTURED_MESH_VERTEX_STRIDE as usize);
+
+impl GpuTexturedMeshVertex {
+    #[inline]
+    pub(crate) const fn from_vertex(v: &TexturedMeshVertex) -> Self {
+        Self {
+            position: v.position.to_array(),
+            normal: v.normal.to_array(),
+            uv: v.uv,
             color: v.color.to_array(),
         }
     }
@@ -71,6 +98,8 @@ pub(crate) struct UploadedMesh {
     pub vertex_buffer: VulkanBuffer,
     pub index_buffer: VulkanBuffer,
     pub index_count: u32,
+    /// Vertex layout stride (`MESH_VERTEX_STRIDE` or `TEXTURED_MESH_VERTEX_STRIDE`).
+    pub vertex_stride: u32,
 }
 
 /// Staging + destination buffers prepared for `vkCmdCopyBuffer2`.
@@ -86,8 +115,18 @@ pub(crate) struct StagedMeshUpload {
 pub(crate) struct PreparedMeshDraw {
     pub vertex_buffer: vk::Buffer,
     pub index_buffer: vk::Buffer,
+    pub first_index: u32,
     pub index_count: u32,
+    /// Texture descriptor set (null for untextured pipelines).
+    pub descriptor_set: vk::DescriptorSet,
     pub push_constants: GpuMeshPushConstants,
+}
+
+/// Vertex layout and texturing of the pipeline a draw list is recorded with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeshPipelineKind {
+    pub vertex_stride: u32,
+    pub textured: bool,
 }
 
 /// Validates `descriptor`, populates a `HOST_VISIBLE | HOST_COHERENT` staging
@@ -101,7 +140,77 @@ pub(crate) fn prepare_mesh_staging_upload(
     descriptor: &MeshDescriptor<'_>,
 ) -> Result<StagedMeshUpload, RenderError> {
     let (vertex_bytes, index_bytes) = descriptor.validate()?;
-    let index_count = u32::try_from(descriptor.indices.len()).map_err(|_| {
+    let gpu_vertices: Vec<GpuMeshVertex> = descriptor
+        .vertices
+        .iter()
+        .map(GpuMeshVertex::from_vertex)
+        .collect();
+    stage_mesh_bytes(
+        device,
+        allocator,
+        &StagedMeshBytes {
+            label: descriptor.label,
+            vertex_raw: bytemuck::cast_slice(&gpu_vertices),
+            index_raw: bytemuck::cast_slice(descriptor.indices),
+            vertex_bytes,
+            index_bytes,
+            vertex_stride: MESH_VERTEX_STRIDE,
+        },
+    )
+}
+
+/// Same as [`prepare_mesh_staging_upload`] for the `48`-byte textured layout.
+#[track_caller]
+pub(crate) fn prepare_textured_mesh_staging_upload(
+    device: &DeviceOwner,
+    allocator: &mut VulkanMemoryAllocator,
+    descriptor: &TexturedMeshDescriptor<'_>,
+) -> Result<StagedMeshUpload, RenderError> {
+    let (vertex_bytes, index_bytes) = descriptor.validate()?;
+    let gpu_vertices: Vec<GpuTexturedMeshVertex> = descriptor
+        .vertices
+        .iter()
+        .map(GpuTexturedMeshVertex::from_vertex)
+        .collect();
+    stage_mesh_bytes(
+        device,
+        allocator,
+        &StagedMeshBytes {
+            label: descriptor.label,
+            vertex_raw: bytemuck::cast_slice(&gpu_vertices),
+            index_raw: bytemuck::cast_slice(descriptor.indices),
+            vertex_bytes,
+            index_bytes,
+            vertex_stride: TEXTURED_MESH_VERTEX_STRIDE,
+        },
+    )
+}
+
+/// Validated vertex and index bytes of one mesh upload.
+struct StagedMeshBytes<'a> {
+    label: &'a str,
+    vertex_raw: &'a [u8],
+    index_raw: &'a [u8],
+    vertex_bytes: u64,
+    index_bytes: u64,
+    vertex_stride: u32,
+}
+
+#[track_caller]
+fn stage_mesh_bytes(
+    device: &DeviceOwner,
+    allocator: &mut VulkanMemoryAllocator,
+    bytes: &StagedMeshBytes<'_>,
+) -> Result<StagedMeshUpload, RenderError> {
+    let StagedMeshBytes {
+        label,
+        vertex_raw,
+        index_raw,
+        vertex_bytes,
+        index_bytes,
+        vertex_stride,
+    } = *bytes;
+    let index_count = u32::try_from(index_raw.len() / 4).map_err(|_| {
         RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
             .with_detail("mesh index count overflows u32")
     })?;
@@ -110,20 +219,13 @@ pub(crate) fn prepare_mesh_staging_upload(
             .with_detail("mesh combined staging byte size overflow")
     })?;
 
-    let mut gpu_vertices = Vec::with_capacity(descriptor.vertices.len());
-    for v in descriptor.vertices {
-        gpu_vertices.push(GpuMeshVertex::from_vertex(v));
-    }
-    let vertex_raw: &[u8] = bytemuck::cast_slice(&gpu_vertices);
-    let index_raw: &[u8] = bytemuck::cast_slice(descriptor.indices);
-
     let staging_buffer = VulkanBuffer::create(
         device,
         allocator,
         staging_total_bytes,
         vk::BufferUsageFlags::TRANSFER_SRC,
         MemoryDomain::HostVisible,
-        &format!("spawn.mesh.{}.staging", descriptor.label),
+        &format!("spawn.mesh.{label}.staging"),
     )?;
 
     if let Err(error) = allocator
@@ -142,7 +244,7 @@ pub(crate) fn prepare_mesh_staging_upload(
         vertex_bytes,
         vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
         MemoryDomain::DeviceLocal,
-        &format!("spawn.mesh.{}.vb", descriptor.label),
+        &format!("spawn.mesh.{label}.vb"),
     ) {
         Ok(buf) => buf,
         Err(error) => {
@@ -157,7 +259,7 @@ pub(crate) fn prepare_mesh_staging_upload(
         index_bytes,
         vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
         MemoryDomain::DeviceLocal,
-        &format!("spawn.mesh.{}.ib", descriptor.label),
+        &format!("spawn.mesh.{label}.ib"),
     ) {
         Ok(buf) => buf,
         Err(error) => {
@@ -173,18 +275,22 @@ pub(crate) fn prepare_mesh_staging_upload(
             vertex_buffer,
             index_buffer,
             index_count,
+            vertex_stride,
         },
         vertex_bytes,
         index_bytes,
     })
 }
 
-/// Validates `view` and `draws` and packs draw records into `out`, reusing `out`'s
-/// existing heap allocation across frames so steady-state rendering performs zero
-/// heap allocations after warm-up.
+/// Validates `view` and `draws` against the pipeline's vertex layout and
+/// texturing and packs draw records into `out`, reusing `out`'s existing heap
+/// allocation across frames so steady-state rendering performs zero heap
+/// allocations after warm-up.
 #[track_caller]
 pub(crate) fn prepare_mesh_draws_into(
     meshes: &GenerationalPool<MeshHandle, UploadedMesh>,
+    textures: &GenerationalPool<TextureHandle, UploadedTexture>,
+    pipeline: MeshPipelineKind,
     out: &mut Vec<PreparedMeshDraw>,
     view: &CameraRelativeView,
     draws: &[MeshDraw],
@@ -197,11 +303,61 @@ pub(crate) fn prepare_mesh_draws_into(
     out.reserve(draws.len());
     for draw in draws {
         let uploaded = meshes.get(draw.mesh)?;
-        let packed = draw.pack_push_constants(view)?;
+        if uploaded.vertex_stride != pipeline.vertex_stride {
+            out.clear();
+            return Err(
+                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
+                    "mesh vertex stride {} does not match the pipeline's vertex stride {}",
+                    uploaded.vertex_stride, pipeline.vertex_stride
+                )),
+            );
+        }
+        let descriptor_set = match (pipeline.textured, draw.texture) {
+            (true, Some(texture)) => match textures.get(texture) {
+                Ok(texture) => texture.descriptor_set,
+                Err(error) => {
+                    out.clear();
+                    return Err(error);
+                }
+            },
+            (false, None) => vk::DescriptorSet::null(),
+            (true, None) => {
+                out.clear();
+                return Err(RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
+                    .with_detail("textured mesh pipelines require `MeshDraw::with_texture`"));
+            }
+            (false, Some(_)) => {
+                out.clear();
+                return Err(RenderError::new(RenderErrorKind::InvalidResourceDescriptor)
+                    .with_detail("untextured mesh pipelines cannot draw with a texture"));
+            }
+        };
+        let (first_index, index_count) = draw.index_range.unwrap_or((0, uploaded.index_count));
+        let in_bounds = first_index
+            .checked_add(index_count)
+            .is_some_and(|end| end <= uploaded.index_count);
+        if !in_bounds || index_count == 0 {
+            out.clear();
+            return Err(
+                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
+                    "index range {first_index}+{index_count} is empty or exceeds the mesh's {} indices",
+                    uploaded.index_count
+                )),
+            );
+        }
+        let packed = match draw.pack_push_constants(view) {
+            Ok(packed) => packed,
+            Err(error) => {
+                out.clear();
+                return Err(error);
+            }
+        };
         out.push(PreparedMeshDraw {
             vertex_buffer: uploaded.vertex_buffer.handle,
             index_buffer: uploaded.index_buffer.handle,
-            index_count: uploaded.index_count,
+            first_index,
+            index_count,
+            descriptor_set,
             push_constants: GpuMeshPushConstants::from_packed(&packed),
         });
     }
@@ -216,6 +372,11 @@ mod tests {
     use crate::mesh::{CameraRelativeView, MeshDraw};
     use ash::vk::Handle as _;
     use spawn_math::{Mat4, Quat, Vec3, Vec4};
+
+    const KIND: MeshPipelineKind = MeshPipelineKind {
+        vertex_stride: MESH_VERTEX_STRIDE,
+        textured: false,
+    };
 
     fn dummy_buffer(raw_handle: u64) -> VulkanBuffer {
         VulkanBuffer {
@@ -257,6 +418,7 @@ mod tests {
                 vertex_buffer: dummy_buffer(1),
                 index_buffer: dummy_buffer(2),
                 index_count: 36,
+                vertex_stride: MESH_VERTEX_STRIDE,
             })
             .unwrap();
         let mesh_b = meshes
@@ -264,6 +426,7 @@ mod tests {
                 vertex_buffer: dummy_buffer(3),
                 index_buffer: dummy_buffer(4),
                 index_count: 6,
+                vertex_stride: MESH_VERTEX_STRIDE,
             })
             .unwrap();
 
@@ -276,8 +439,9 @@ mod tests {
             })
             .collect();
 
+        let textures = GenerationalPool::new();
         let mut scratch = Vec::new();
-        prepare_mesh_draws_into(&meshes, &mut scratch, &view, &draws_8).unwrap();
+        prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &draws_8).unwrap();
         assert_eq!(scratch.len(), 8);
         let cap_after_warmup = scratch.capacity();
         let ptr_after_warmup = scratch.as_ptr();
@@ -285,31 +449,34 @@ mod tests {
 
         // Smaller draw list, empty draw list, and peak-size draw list must all
         // reuse the exact backing allocation with zero reallocation.
-        prepare_mesh_draws_into(&meshes, &mut scratch, &view, &draws_8[..3]).unwrap();
+        prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &draws_8[..3])
+            .unwrap();
         assert_eq!(scratch.len(), 3);
         assert_eq!(scratch.capacity(), cap_after_warmup);
         assert_eq!(scratch.as_ptr(), ptr_after_warmup);
 
-        prepare_mesh_draws_into(&meshes, &mut scratch, &view, &[]).unwrap();
+        prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &[]).unwrap();
         assert!(scratch.is_empty());
         assert_eq!(scratch.capacity(), cap_after_warmup);
         assert_eq!(scratch.as_ptr(), ptr_after_warmup);
 
-        prepare_mesh_draws_into(&meshes, &mut scratch, &view, &draws_8).unwrap();
+        prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &draws_8).unwrap();
         assert_eq!(scratch.len(), 8);
         assert_eq!(scratch.capacity(), cap_after_warmup);
         assert_eq!(scratch.as_ptr(), ptr_after_warmup);
 
         // An invalid draw clears stale entries without dropping capacity.
         let bad_draws = [MeshDraw::new(MeshHandle::from_raw(99, 1), Vec3::ZERO)];
-        let err = prepare_mesh_draws_into(&meshes, &mut scratch, &view, &bad_draws).unwrap_err();
+        let err =
+            prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &bad_draws)
+                .unwrap_err();
         assert_eq!(err.kind(), RenderErrorKind::InvalidResourceHandle);
         assert!(scratch.is_empty());
         assert_eq!(scratch.capacity(), cap_after_warmup);
         assert_eq!(scratch.as_ptr(), ptr_after_warmup);
 
         // Subsequent valid steady-state frame still performs zero reallocations.
-        prepare_mesh_draws_into(&meshes, &mut scratch, &view, &draws_8).unwrap();
+        prepare_mesh_draws_into(&meshes, &textures, KIND, &mut scratch, &view, &draws_8).unwrap();
         assert_eq!(scratch.len(), 8);
         assert_eq!(scratch.capacity(), cap_after_warmup);
         assert_eq!(scratch.as_ptr(), ptr_after_warmup);

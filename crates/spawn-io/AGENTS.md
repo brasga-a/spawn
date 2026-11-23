@@ -8,7 +8,7 @@ Low-level data input/output: filesystem operations, byte streams, virtual paths/
 
 ## Responsibilities
 
-- Filesystem access, path handling, and stream/reader/writer abstractions (PLANNED).
+- Filesystem access and path handling (`EXISTS`: `VirtualPath`, `ByteSource`, `DirectorySource`, `MemorySource`); stream/reader/writer abstractions (`PLANNED`).
 - Virtual file systems/mounts (e.g. packaged archives vs. loose files) if a feature requires them.
 - Sync and async read primitives with explicit error types.
 - File watching primitives for hot reload, if needed.
@@ -50,7 +50,27 @@ Low-level data input/output: filesystem operations, byte streams, virtual paths/
 
 ## Current Implementation Status
 
-`SCAFFOLD`. `src/lib.rs` contains only a crate-level doc comment (no items, no tests); `Cargo.toml` declares no dependencies and inherits `version`, `edition`, `license`, `rust-version` and lints from the workspace. No filesystem, stream, or path abstraction exists.
+`EXISTS` (ADR-0015 first version): `#![forbid(unsafe_code)]`, no dependencies.
+
+| Item | Module | Notes |
+| --- | --- | --- |
+| `VirtualPath`, `MAX_VIRTUAL_PATH_BYTES` | `path` | Normalized relative `/`-separated UTF-8 path: rejects empty, absolute, `.`/`..`/empty segments, `\\`, `:` and control characters; `resolve` applies a glTF-style relative reference lexically and errors when it leaves the root |
+| `ByteSource` | `source` | `Send + Sync` read-only trait: `label`, `read(path, max_bytes)` (bounded before allocating), `exists`, `list` (sorted) |
+| `DirectorySource` | `source` | Files under a canonicalized directory; symlinks that resolve outside the root return `IO-0005`; `list` does not follow symlinks (`MAX_LIST_DEPTH` 32, `MAX_LISTED_FILES` 100 000); `disk_path` for tools that write next to sources |
+| `MemorySource` | `source` | In-memory backend for tests |
+| `IoError`, `IoErrorKind` | `error` | Boxed, located, coded, with path, detail and flattened cause (ADR-0009) |
+
+**Error codes:**
+
+| Code | Kind | Meaning |
+| --- | --- | --- |
+| `IO-0001` | `InvalidPath` | Not a valid virtual path, or a relative reference leaves the root |
+| `IO-0002` | `NotFound` | No file at the path |
+| `IO-0003` | `TooLarge` | File larger than the caller's byte limit |
+| `IO-0004` | `ReadFailed` | Operating-system read, stat or listing failure |
+| `IO-0005` | `OutsideRoot` | The path resolves (through a symlink) outside the source root |
+
+Not implemented: streams, async reads, archives/mounts, file watching, writes.
 
 ## Agent Instructions
 
