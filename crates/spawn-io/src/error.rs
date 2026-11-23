@@ -198,7 +198,8 @@ mod tests {
             .with_detail("no such file in source `assets`");
         let report = error.to_string();
         assert!(report.starts_with("error[IO-0002]: file not found\n  --> "));
-        assert!(report.contains("crates/spawn-io/src/error.rs"));
+        // `file!()` uses the platform separator, as the recorded location does.
+        assert!(report.contains(file!()), "{report}");
         assert!(report.contains("= path: textures/brick.png"));
         assert!(report.contains("= detail: no such file in source `assets`"));
         assert_eq!(std::mem::size_of::<IoError>(), std::mem::size_of::<usize>());

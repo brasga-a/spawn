@@ -296,6 +296,9 @@ mod tests {
         fs::create_dir_all(temp.0.join("models/crate")).unwrap();
         fs::write(temp.0.join("models/crate/crate.gltf"), b"{}").unwrap();
         fs::write(temp.0.join("readme.txt"), b"hello world").unwrap();
+        // A backslash is a separator on Windows; elsewhere it is a legal name
+        // character that `list` must skip.
+        #[cfg(unix)]
         fs::write(temp.0.join("bad name\\.txt"), b"x").unwrap();
 
         let source = DirectorySource::new(&temp.0).unwrap();
