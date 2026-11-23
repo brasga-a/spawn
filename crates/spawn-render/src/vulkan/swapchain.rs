@@ -26,7 +26,7 @@ pub(crate) struct Swapchain {
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
     pub present_semaphores: Vec<vk::Semaphore>,
-    /// Frames wait for the previous presentation (`PresentModePreference::Paced`
+    /// Frames wait for an earlier presentation (`PresentModePreference::Paced`
     /// with present wait available); presents then carry a `VkPresentIdKHR`.
     pub paced: bool,
     /// Present id of the latest queued present (0: none yet). Ids are per

@@ -96,10 +96,10 @@ pub enum PresentModePreference {
     Mailbox,
     /// Present immediately; may tear.
     Immediate,
-    /// One frame per displayed refresh without FIFO's queue: Mailbox
+    /// One frame per displayed refresh with a short queue: Mailbox
     /// presentation, with each frame waiting (`VK_KHR_present_wait`) until the
-    /// previous one reached the display. Never tears, renders at the display
-    /// rate with about one refresh of queueing, and avoids WSI FIFO pacing
+    /// frame two presents back reached the display. Never tears, renders at the
+    /// display rate with one frame queued, and avoids WSI FIFO pacing
     /// paths (such as Mesa's Wayland `wp_commit_timing_v1` timestamps, which
     /// skip refreshes on some compositors). Falls back to [`Self::Fifo`] when
     /// the device lacks present wait or the surface lacks Mailbox.

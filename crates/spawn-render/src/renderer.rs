@@ -288,8 +288,9 @@ impl<'window> Renderer<'window> {
     }
 
     /// Under [`PresentModePreference::Paced`](crate::PresentModePreference::Paced),
-    /// blocks until the previously presented frame reached the display (at
-    /// most 50 ms, so hidden windows keep running); otherwise returns at once.
+    /// blocks until the frame presented two presents ago reached the display,
+    /// keeping one frame queued (at most 50 ms, so hidden windows keep
+    /// running); otherwise returns at once.
     ///
     /// Every frame paces itself, so calling this is optional. Calling it at the
     /// top of the frame, before sampling input, moves the vsync wait ahead of

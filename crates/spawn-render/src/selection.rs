@@ -348,7 +348,7 @@ pub(crate) enum PresentModeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PresentModeChoice {
     pub kind: PresentModeKind,
-    /// Wait for the previous frame's presentation before each frame.
+    /// Wait for an earlier frame's presentation before each frame.
     pub paced: bool,
 }
 

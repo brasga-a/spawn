@@ -100,7 +100,7 @@ mod linux {
 
         fn pace_frame(&mut self) -> Result<(), EngineError> {
             Renderer::pace_frame(self)
-                .map_err(|err| map_render_error("waiting for the previous present", err))
+                .map_err(|err| map_render_error("waiting for an earlier present", err))
         }
 
         fn drain_validation_messages(&mut self, out: &mut Vec<ValidationMessage>) -> u64 {

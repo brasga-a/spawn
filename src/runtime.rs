@@ -38,7 +38,7 @@ use crate::scene::{MESH_3D_FS_ARTIFACT, MESH_3D_VS_ARTIFACT, ProceduralScene};
 pub mod frame_scopes {
     /// One whole loop iteration (pacing, events, simulation, presentation).
     pub const FRAME: &str = "frame";
-    /// Waiting for the previous frame to reach the display before sampling
+    /// Waiting for an earlier frame to reach the display before sampling
     /// input (`PresentModePreference::Paced`; near zero otherwise).
     pub const PACE: &str = "frame.pace";
     /// Pumping and dispatching platform events.
@@ -147,7 +147,7 @@ pub trait RenderSurface {
     /// Current coarse presentation state.
     fn state(&self) -> PresentationState;
 
-    /// Blocks until the previous frame reached the display when the surface
+    /// Blocks until an earlier frame reached the display when the surface
     /// paces frames (`PresentModePreference::Paced`); otherwise returns at
     /// once. The loop calls it before pumping input so the vsync wait comes
     /// before input sampling and simulation rather than after them.

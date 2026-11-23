@@ -72,8 +72,8 @@ mod frame_scopes {
     pub(super) const SUBMIT: &str = "render.submit";
     /// `vkQueuePresentKHR`: Mesa's Wayland FIFO throttling may block here.
     pub(super) const PRESENT: &str = "render.present";
-    /// `vkWaitForPresentKHR` on the previous frame (`Paced` only): the
-    /// intended vsync wait.
+    /// `vkWaitForPresentKHR` on an earlier frame (`Paced` only): the intended
+    /// vsync wait.
     pub(super) const PRESENT_WAIT: &str = "render.present_wait";
 }
 use swapchain::{Swapchain, SwapchainBuild, query_chosen_surface_format};
@@ -83,7 +83,19 @@ use swapchain::{Swapchain, SwapchainBuild, query_chosen_surface_format};
 /// timeout skips the frame.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Longest a paced frame waits for the previous frame to reach the display.
+/// Presents a paced frame may run ahead of the display: frame `n` waits until
+/// present `n - PACED_PRESENTS_AHEAD` reached it, so one frame stays queued.
+///
+/// With `1` (wait for the previous frame) the wait returns at the page flip,
+/// when the compositor may already have composed the next refresh with the
+/// old buffer: on Hyprland 0.56.2 every commit then lands one refresh late and
+/// the rate halves (measured 31 fps on 60 Hz, 2026-11-23). With `2` each commit
+/// still lands two refreshes after its wait, but one is committed per refresh,
+/// so the display rate holds with about two refreshes of submit-to-scanout
+/// latency (FIFO with three images queues three).
+const PACED_PRESENTS_AHEAD: u64 = 2;
+
+/// Longest a paced frame waits for an earlier frame to reach the display.
 /// A compositor does not present hidden windows, so the wait gives up and the
 /// frame proceeds; three refreshes at 60 Hz keep visible frames unaffected and
 /// throttle a hidden window to about 20 fps.
@@ -251,8 +263,9 @@ impl VulkanRenderer {
             .is_some_and(|swapchain| swapchain.paced)
     }
 
-    /// Under `Paced`, blocks until the previous frame reached the display (at
-    /// most [`PRESENT_WAIT_TIMEOUT`]); otherwise returns at once. Waits at most
+    /// Under `Paced`, blocks until the frame [`PACED_PRESENTS_AHEAD`] presents
+    /// back reached the display (at most [`PRESENT_WAIT_TIMEOUT`]); otherwise
+    /// returns at once. Waits at most
     /// once per presented frame, so calling it before sampling input and
     /// again from the frame itself costs nothing extra.
     pub(crate) fn pace_frame(&mut self) -> Result<(), RenderError> {
@@ -262,10 +275,12 @@ impl VulkanRenderer {
         let Some(swapchain) = self.swapchain.as_mut() else {
             return Ok(());
         };
-        if !swapchain.paced || swapchain.last_present_id <= swapchain.waited_present_id {
+        let present_id = swapchain
+            .last_present_id
+            .saturating_sub(PACED_PRESENTS_AHEAD - 1);
+        if !swapchain.paced || present_id == 0 || present_id <= swapchain.waited_present_id {
             return Ok(());
         }
-        let present_id = swapchain.last_present_id;
         swapchain.waited_present_id = present_id;
         let timeout = u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
         let waited = {
