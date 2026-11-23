@@ -33,6 +33,10 @@ enum DeferredObject {
         layout: vk::PipelineLayout,
     },
     ShaderModule(vk::ShaderModule),
+    DescriptorSet {
+        pool: vk::DescriptorPool,
+        set: vk::DescriptorSet,
+    },
 }
 
 struct RetiredVulkanObject {
@@ -107,6 +111,16 @@ impl VulkanBuffer {
     }
 }
 
+/// Parameters of a 2D optimal-tiling image.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageDesc {
+    pub extent: SurfaceSize,
+    pub mip_levels: u32,
+    pub format: vk::Format,
+    pub usage: vk::ImageUsageFlags,
+    pub aspect: vk::ImageAspectFlags,
+}
+
 /// Suballocated 2D optimal-tiling `VkImage` and its `VkImageView`.
 pub(crate) struct VulkanImage {
     pub image: vk::Image,
@@ -126,6 +140,42 @@ impl VulkanImage {
         aspect: vk::ImageAspectFlags,
         debug_name: &str,
     ) -> Result<Self, RenderError> {
+        Self::create(
+            device,
+            allocator,
+            &ImageDesc {
+                extent,
+                mip_levels: 1,
+                format,
+                usage,
+                aspect,
+            },
+            debug_name,
+        )
+    }
+
+    /// Creates a suballocated 2D optimal-tiling image with `desc.mip_levels`
+    /// levels and a view covering all of them.
+    pub(crate) fn create(
+        device: &DeviceOwner,
+        allocator: &mut VulkanMemoryAllocator,
+        desc: &ImageDesc,
+        debug_name: &str,
+    ) -> Result<Self, RenderError> {
+        let ImageDesc {
+            extent,
+            mip_levels,
+            format,
+            usage,
+            aspect,
+        } = *desc;
+        if mip_levels == 0 {
+            return Err(
+                RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
+                    "cannot create 2D image `{debug_name}` with 0 mip levels"
+                )),
+            );
+        }
         if extent.is_empty() {
             return Err(
                 RenderError::new(RenderErrorKind::InvalidResourceDescriptor).with_detail(format!(
@@ -153,7 +203,7 @@ impl VulkanImage {
                 height: extent.height,
                 depth: 1,
             })
-            .mip_levels(1)
+            .mip_levels(mip_levels)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -204,7 +254,7 @@ impl VulkanImage {
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(aspect)
                     .base_mip_level(0)
-                    .level_count(1)
+                    .level_count(mip_levels)
                     .base_array_layer(0)
                     .layer_count(1),
             );
@@ -593,6 +643,27 @@ impl VulkanMemoryAllocator {
         }
     }
 
+    /// Frees `set` back to `pool` once `last_used_timeline` completes. The pool
+    /// must outlive [`VulkanMemoryAllocator::shutdown`].
+    pub(crate) fn retire_descriptor_set(
+        &mut self,
+        device: &DeviceOwner,
+        pool: vk::DescriptorPool,
+        set: vk::DescriptorSet,
+        completed_timeline: u64,
+        last_used_timeline: u64,
+    ) {
+        let object = DeferredObject::DescriptorSet { pool, set };
+        if completed_timeline >= last_used_timeline {
+            destroy_deferred_object(device, object);
+        } else {
+            self.retired_objects.push(RetiredVulkanObject {
+                object,
+                last_used_timeline,
+            });
+        }
+    }
+
     /// Reclaims all retired Vulkan handles and memory suballocations whose
     /// `last_used_timeline <= completed_timeline`, destroying child handles
     /// strictly before freeing any dedicated `VkDeviceMemory` blocks.
@@ -658,6 +729,11 @@ fn destroy_deferred_object(device: &DeviceOwner, object: DeferredObject) {
             }
             DeferredObject::ShaderModule(module) => {
                 device.device.destroy_shader_module(module, None);
+            }
+            DeferredObject::DescriptorSet { pool, set } => {
+                // The pool is created with `FREE_DESCRIPTOR_SET`; freeing cannot
+                // fail in a way that leaks anything (the pool reclaims it on destroy).
+                let _ = device.device.free_descriptor_sets(pool, &[set]);
             }
         }
     }

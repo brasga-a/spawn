@@ -53,6 +53,12 @@ pub enum RenderErrorKind {
     /// `REND-0014`: a pipeline or render-target descriptor has invalid
     /// parameters or target compatibility.
     InvalidResourceDescriptor,
+    /// `REND-0015`: the GPU cannot sample or upload a texture format (for
+    /// example BC7 without the `textureCompressionBC` feature).
+    UnsupportedTextureFormat,
+    /// `REND-0016`: a cooked texture or mesh payload is corrupt, truncated,
+    /// oversized, or uses an unsupported format version.
+    InvalidCookedAsset,
 }
 
 impl RenderErrorKind {
@@ -73,6 +79,8 @@ impl RenderErrorKind {
             Self::GpuMemoryExhausted => "REND-0012",
             Self::InvalidResourceHandle => "REND-0013",
             Self::InvalidResourceDescriptor => "REND-0014",
+            Self::UnsupportedTextureFormat => "REND-0015",
+            Self::InvalidCookedAsset => "REND-0016",
         }
     }
 
@@ -93,6 +101,8 @@ impl RenderErrorKind {
             Self::GpuMemoryExhausted => "GPU memory allocation failed or exceeded budget",
             Self::InvalidResourceHandle => "invalid or stale render resource handle",
             Self::InvalidResourceDescriptor => "invalid render resource or target descriptor",
+            Self::UnsupportedTextureFormat => "the GPU does not support this texture format",
+            Self::InvalidCookedAsset => "invalid cooked texture or mesh payload",
         }
     }
 }
@@ -256,9 +266,11 @@ mod tests {
             K::GpuMemoryExhausted,
             K::InvalidResourceHandle,
             K::InvalidResourceDescriptor,
+            K::UnsupportedTextureFormat,
+            K::InvalidCookedAsset,
         ];
         let codes: Vec<_> = kinds.iter().map(|kind| kind.code()).collect();
-        let expected: Vec<_> = (1..=14).map(|n| format!("REND-{n:04}")).collect();
+        let expected: Vec<_> = (1..=16).map(|n| format!("REND-{n:04}")).collect();
         assert_eq!(codes, expected);
     }
 

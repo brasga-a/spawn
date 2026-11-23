@@ -25,6 +25,10 @@ pub enum CliErrorKind {
     ShaderCompilationFailed,
     /// `CLI-0006`: SPIR-V reflection extraction, layout validation, or cooked artifact I/O failed.
     ShaderReflectionFailed,
+    /// `CLI-0007`: unreadable or malformed asset source (glTF, buffer, image) or `.meta` sidecar.
+    InvalidAssetSource,
+    /// `CLI-0008`: encoding or writing a cooked asset, sidecar, or catalog failed.
+    AssetCookFailed,
 }
 
 impl CliErrorKind {
@@ -37,6 +41,8 @@ impl CliErrorKind {
             Self::InvalidShaderSource => "CLI-0004",
             Self::ShaderCompilationFailed => "CLI-0005",
             Self::ShaderReflectionFailed => "CLI-0006",
+            Self::InvalidAssetSource => "CLI-0007",
+            Self::AssetCookFailed => "CLI-0008",
         }
     }
 
@@ -53,6 +59,8 @@ impl CliErrorKind {
             Self::ShaderReflectionFailed => {
                 "SPIR-V reflection or cooked artifact validation failed"
             }
+            Self::InvalidAssetSource => "invalid asset source file",
+            Self::AssetCookFailed => "writing a cooked asset failed",
         }
     }
 
@@ -64,7 +72,9 @@ impl CliErrorKind {
             | Self::CompilerVersionMismatch
             | Self::InvalidShaderSource
             | Self::ShaderCompilationFailed
-            | Self::ShaderReflectionFailed => 1,
+            | Self::ShaderReflectionFailed
+            | Self::InvalidAssetSource
+            | Self::AssetCookFailed => 1,
         }
     }
 }
@@ -245,9 +255,11 @@ mod tests {
             CliErrorKind::InvalidShaderSource,
             CliErrorKind::ShaderCompilationFailed,
             CliErrorKind::ShaderReflectionFailed,
+            CliErrorKind::InvalidAssetSource,
+            CliErrorKind::AssetCookFailed,
         ];
         let codes: Vec<_> = kinds.iter().map(|k| k.code()).collect();
-        let expected: Vec<_> = (1..=6).map(|n| format!("CLI-{n:04}")).collect();
+        let expected: Vec<_> = (1..=8).map(|n| format!("CLI-{n:04}")).collect();
         assert_eq!(codes, expected);
     }
 

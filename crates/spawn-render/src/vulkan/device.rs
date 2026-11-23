@@ -8,6 +8,7 @@ use crate::error::{RenderError, RenderErrorKind};
 use crate::selection::{
     DeviceCandidate, DeviceLimits, QueueFamily, RequiredFeatures, decode_version, select_device,
 };
+use crate::texture::TextureFormat;
 use crate::types::{GpuKind, RendererInfo};
 use crate::vulkan::instance::InstanceOwner;
 use crate::vulkan::surface::SurfaceOwner;
@@ -26,7 +27,37 @@ pub(crate) struct DeviceOwner {
     pub max_push_constants_size: u32,
     pub max_vertex_input_attributes: u32,
     pub max_vertex_input_binding_stride: u32,
+    /// Whether `textureCompressionBC` is enabled (optional; needed for BC7 textures).
+    pub texture_compression_bc: bool,
+    /// Texture formats usable as optimal-tiling `SAMPLED_IMAGE` + `TRANSFER_DST`
+    /// with linear filtering, indexed by [`texture_format_index`].
+    sampled_texture_formats: [bool; SAMPLED_FORMAT_COUNT],
     debug_utils: Option<ext::debug_utils::Device>,
+}
+
+const ALL_TEXTURE_FORMATS: [TextureFormat; 4] = [
+    TextureFormat::Rgba8Unorm,
+    TextureFormat::Rgba8Srgb,
+    TextureFormat::Bc7Unorm,
+    TextureFormat::Bc7Srgb,
+];
+const SAMPLED_FORMAT_COUNT: usize = ALL_TEXTURE_FORMATS.len();
+
+fn texture_format_index(format: TextureFormat) -> usize {
+    ALL_TEXTURE_FORMATS
+        .iter()
+        .position(|candidate| *candidate == format)
+        .unwrap_or(usize::MAX)
+}
+
+/// Vulkan format of a [`TextureFormat`].
+pub(crate) const fn texture_format_to_vk(format: TextureFormat) -> vk::Format {
+    match format {
+        TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+        TextureFormat::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
+        TextureFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
+    }
 }
 
 impl DeviceOwner {
@@ -76,9 +107,16 @@ impl DeviceOwner {
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(required.dynamic_rendering)
             .synchronization2(required.synchronization2);
+        // Optional: BC texture compression (ADR-0015 cooks color textures to BC7).
+        // SAFETY: `physical` was enumerated from this instance.
+        let supported_base = unsafe { instance.instance.get_physical_device_features(physical) };
+        let texture_compression_bc = supported_base.texture_compression_bc == vk::TRUE;
+        let base_features =
+            vk::PhysicalDeviceFeatures::default().texture_compression_bc(texture_compression_bc);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
+            .enabled_features(&base_features)
             .push_next(&mut features12)
             .push_next(&mut features13);
         // SAFETY: `physical` was enumerated from this instance.
@@ -99,6 +137,23 @@ impl DeviceOwner {
         let chosen_candidate = candidates
             .get(choice.candidate)
             .ok_or_else(|| RenderError::new(RenderErrorKind::NoSuitableDevice))?;
+        let required_texture_features = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        let sampled_texture_formats = ALL_TEXTURE_FORMATS.map(|format| {
+            if format.is_block_compressed() && !texture_compression_bc {
+                return false;
+            }
+            // SAFETY: `physical` was enumerated from this instance.
+            let props = unsafe {
+                instance
+                    .instance
+                    .get_physical_device_format_properties(physical, texture_format_to_vk(format))
+            };
+            props
+                .optimal_tiling_features
+                .contains(required_texture_features)
+        });
         let owner = Self {
             swapchain: khr::swapchain::Device::new(&instance.instance, &device),
             debug_utils: instance
@@ -114,9 +169,19 @@ impl DeviceOwner {
             max_push_constants_size: physical_props.limits.max_push_constants_size,
             max_vertex_input_attributes: physical_props.limits.max_vertex_input_attributes,
             max_vertex_input_binding_stride: physical_props.limits.max_vertex_input_binding_stride,
+            texture_compression_bc,
+            sampled_texture_formats,
         };
-        let info = renderer_info(instance, physical, chosen_candidate);
+        let info = renderer_info(instance, physical, chosen_candidate, texture_compression_bc);
         Ok((owner, info))
+    }
+
+    /// Whether `format` can be uploaded and sampled with linear filtering.
+    pub(crate) fn supports_sampled_texture(&self, format: TextureFormat) -> bool {
+        self.sampled_texture_formats
+            .get(texture_format_index(format))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Gives a Vulkan object a debug name (RenderDoc, validation messages).
@@ -299,6 +364,7 @@ fn renderer_info(
     instance: &InstanceOwner,
     physical: vk::PhysicalDevice,
     candidate: &DeviceCandidate,
+    texture_compression_bc: bool,
 ) -> RendererInfo {
     let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
     {
@@ -329,5 +395,6 @@ fn renderer_info(
         driver: driver.trim().to_owned(),
         validation_enabled: instance.validation_enabled(),
         sync_validation_enabled: instance.sync_validation_enabled(),
+        texture_compression_bc,
     }
 }

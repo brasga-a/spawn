@@ -9,3 +9,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# `pure`: portable Rust implementation only, so this runtime crate links no C or
+# assembly (root Workspace rules).
+blake3 = { workspace = true, features = ["pure"] }
+ron = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+spawn-io = { version = "0.1.0", path = "../spawn-io", default-features = false }
+uuid = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }

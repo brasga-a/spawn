@@ -16,6 +16,10 @@
 //!   - Mesh staging upload: `vkCmdCopyBuffer2` followed by `COPY (TRANSFER_WRITE)`
 //!     → `VERTEX_ATTRIBUTE_INPUT (VERTEX_ATTRIBUTE_READ)` and
 //!     `INDEX_INPUT (INDEX_READ)` `VkBufferMemoryBarrier2`s.
+//!   - Texture staging upload: `UNDEFINED → TRANSFER_DST_OPTIMAL` (all mips),
+//!     one `vkCmdCopyBufferToImage2` region per mip, then `TRANSFER_DST_OPTIMAL →
+//!     SHADER_READ_ONLY_OPTIMAL` ordering `COPY (TRANSFER_WRITE)` before
+//!     `FRAGMENT_SHADER (SHADER_SAMPLED_READ)`.
 //!   - Swapchain color: `UNDEFINED → COLOR_ATTACHMENT_OPTIMAL`, then
 //!     `COLOR_ATTACHMENT_OPTIMAL → PRESENT_SRC_KHR`.
 //!   - Reversed-Z `D32_SFLOAT` depth: `UNDEFINED → DEPTH_ATTACHMENT_OPTIMAL`
@@ -30,6 +34,7 @@ use ash::vk;
 
 use crate::depth::REVERSED_Z_CLEAR_DEPTH;
 use crate::error::{RenderError, RenderErrorKind};
+use crate::texture::MipLevel;
 use crate::types::SurfaceSize;
 use crate::vulkan::device::DeviceOwner;
 use crate::vulkan::mesh::PreparedMeshDraw;
@@ -274,6 +279,109 @@ impl Frames {
             vk_device.cmd_pipeline_barrier2(
                 commands_handle,
                 &vk::DependencyInfo::default().buffer_memory_barriers(&post_copy_barriers),
+            );
+            vk_device
+                .end_command_buffer(commands_handle)
+                .map_err(|result| vk_error("vkEndCommandBuffer", result))?;
+        }
+
+        self.submit_timeline_only(device, ticket, commands_handle)
+    }
+
+    /// Records and submits the texture staging upload: transitions every mip of
+    /// `image` to `TRANSFER_DST_OPTIMAL`, copies each level from its offset in
+    /// `staging_buffer`, and transitions the image to `SHADER_READ_ONLY_OPTIMAL`
+    /// for fragment-shader sampling. Returns the signaled timeline value.
+    pub(crate) fn execute_texture_staging_upload(
+        &mut self,
+        device: &DeviceOwner,
+        staging_buffer: vk::Buffer,
+        image: vk::Image,
+        mip_level_count: u32,
+        levels: &[MipLevel],
+    ) -> Result<u64, RenderError> {
+        let ticket = self.begin(device)?;
+        let commands_handle = self.slot(&ticket)?.commands;
+        let pool_handle = self.slot(&ticket)?.pool;
+        let vk_device = &device.device;
+
+        // SAFETY: `begin` waited for this slot's previous submission to complete.
+        unsafe { vk_device.reset_command_pool(pool_handle, vk::CommandPoolResetFlags::empty()) }
+            .map_err(|result| vk_error("vkResetCommandPool", result))?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `commands_handle` is in initial state after resetting `pool_handle`.
+        unsafe { vk_device.begin_command_buffer(commands_handle, &begin_info) }
+            .map_err(|result| vk_error("vkBeginCommandBuffer", result))?;
+
+        let all_mips = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(mip_level_count)
+            .base_array_layer(0)
+            .layer_count(1);
+        let to_transfer = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::NONE)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(all_mips)];
+        let regions: Vec<vk::BufferImageCopy2<'_>> = levels
+            .iter()
+            .map(|level| {
+                vk::BufferImageCopy2::default()
+                    .buffer_offset(level.offset)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(level.level)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width: level.width,
+                        height: level.height,
+                        depth: 1,
+                    })
+            })
+            .collect();
+        let copy = vk::CopyBufferToImageInfo2::default()
+            .src_buffer(staging_buffer)
+            .dst_image(image)
+            .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .regions(&regions);
+        let to_sampled = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(all_mips)];
+
+        // SAFETY: `commands_handle` is recording; `staging_buffer` and `image` belong to
+        // `device` and stay alive until this timeline value completes; every region lies
+        // inside both the staging buffer (validated mip layout) and the image's mips.
+        unsafe {
+            vk_device.cmd_pipeline_barrier2(
+                commands_handle,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_transfer),
+            );
+            vk_device.cmd_copy_buffer_to_image2(commands_handle, &copy);
+            vk_device.cmd_pipeline_barrier2(
+                commands_handle,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_sampled),
             );
             vk_device
                 .end_command_buffer(commands_handle)
@@ -719,15 +827,34 @@ fn record_pass_draws(
             push_stage_flags,
             draws,
         } => {
+            // Non-null descriptor sets use the texture set layout that `layout` has at
+            // set 0 (`prepare_mesh_draws_into` sets them only for textured pipelines),
+            // their images are `SHADER_READ_ONLY_OPTIMAL`, and `first_index +
+            // index_count` lies within each index buffer (checked there too).
+            //
             // SAFETY: `commands` is inside an active `cmd_begin_rendering` pass matching
-            // `pipeline`; `push_stage_flags` matches `layout`'s `VkPushConstantRange`
-            // (`128` bytes), and each `PreparedMeshDraw`'s `DEVICE_LOCAL` vertex/index
-            // buffers belong to `vk_device` and stay alive until timeline completion.
+            // `pipeline`; `push_stage_flags` matches `layout`'s 128-byte push range; the
+            // vertex/index buffers and descriptor sets belong to `vk_device` and stay
+            // alive until timeline completion; see the invariants above.
             unsafe {
                 vk_device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 vk_device.cmd_set_viewport(commands, 0, &viewports);
                 vk_device.cmd_set_scissor(commands, 0, &scissors);
+                let mut bound_set = vk::DescriptorSet::null();
                 for item in draws {
+                    if item.descriptor_set != vk::DescriptorSet::null()
+                        && item.descriptor_set != bound_set
+                    {
+                        vk_device.cmd_bind_descriptor_sets(
+                            commands,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            layout,
+                            0,
+                            &[item.descriptor_set],
+                            &[],
+                        );
+                        bound_set = item.descriptor_set;
+                    }
                     vk_device.cmd_push_constants(
                         commands,
                         layout,
@@ -744,7 +871,14 @@ fn record_pass_draws(
                         0,
                         vk::IndexType::UINT32,
                     );
-                    vk_device.cmd_draw_indexed(commands, item.index_count, 1, 0, 0, 0);
+                    vk_device.cmd_draw_indexed(
+                        commands,
+                        item.index_count,
+                        1,
+                        item.first_index,
+                        0,
+                        0,
+                    );
                 }
             }
         }

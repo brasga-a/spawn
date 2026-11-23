@@ -1294,7 +1294,6 @@ fn f3d_t13_shader_toolchain_headless_tree_build_rs_and_uncommitted_spv_audit() {
         "x11rb",
         "spawn-platform",
         "spawn-input",
-        "serde_json",
         "tempfile",
         "thiserror",
         "anyhow",
@@ -1303,6 +1302,39 @@ fn f3d_t13_shader_toolchain_headless_tree_build_rs_and_uncommitted_spv_audit() {
             !crate_names.contains(forbidden),
             "`spawn-cli` normal dependency tree must not contain `{forbidden}`:\n{tree}"
         );
+    }
+
+    // `serde_json` is not approved for direct use; it may only arrive as the
+    // JSON layer of the approved `gltf` crate (ADR-0015).
+    let inverse = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .env("CARGO_TERM_COLOR", "never")
+        .args([
+            "tree",
+            "--color",
+            "never",
+            "-p",
+            "spawn-cli",
+            "-e",
+            "normal",
+            "-i",
+            "serde_json",
+            "--depth",
+            "1",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    if inverse.status.success() {
+        let dependents = String::from_utf8(inverse.stdout).unwrap();
+        for line in dependents.lines().skip(1) {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            assert!(
+                matches!(name, "gltf" | "gltf-json"),
+                "`serde_json` may only be pulled by `gltf`, but `{name}` depends on it:\n{dependents}"
+            );
+        }
     }
 
     // 2. Zero `build.rs` files invoking `slangc` (`SPN-INV-084`).

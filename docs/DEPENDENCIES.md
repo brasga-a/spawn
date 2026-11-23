@@ -22,8 +22,8 @@ Rules ([ADR-0008](adr/0008-third-party-license-policy.md), root [Workspace](../A
 | `xkbcommon` | MIT | dep | `spawn-platform` | Linux keyboard keymaps | [0001](adr/0001-in-house-platform-layer.md) | no |
 | `raw-window-handle` | MIT/Apache-2.0/Zlib | dep | `spawn-platform`, `spawn-render` | Window handle contract | [0004](adr/0004-in-house-graphics-api.md) | yes (`spawn-platform`, feature `wayland`; `spawn-render`, feature `vulkan`) |
 | `ash` | MIT/Apache-2.0 | dep | `spawn-render` | Vulkan bindings | [0004](adr/0004-in-house-graphics-api.md) | yes (`spawn-render`, feature `vulkan`; 0.38, `loaded` + `std`) |
-| `serde` | MIT/Apache-2.0 | dep | data-defining crates | Serialization framework | [0013](adr/0013-declarative-data-format.md) | no |
-| `ron` | MIT/Apache-2.0 | dep | data-defining crates | Authored data format | [0013](adr/0013-declarative-data-format.md) | no |
+| `serde` | MIT/Apache-2.0 | dep | data-defining crates | Serialization framework | [0013](adr/0013-declarative-data-format.md) | yes (`spawn-assets` 1.0, `std` + `derive`) |
+| `ron` | MIT/Apache-2.0 | dep | data-defining crates | Authored data format | [0013](adr/0013-declarative-data-format.md) | yes (`spawn-assets` 0.12: `.meta` sidecars, `catalog.ron`) |
 | `mlua` (feature `luau`) | MIT | dep | `spawn-scripting` | Luau integration | [0017](adr/0017-luau-scripting-runtime.md) (proposed) | no |
 | ufbx bindings | MIT | tool | `spawn-cli` | FBX import | [0015](adr/0015-asset-pipeline.md) | no |
 | `slangc` (external compiler) | Apache-2.0 WITH LLVM-exception | tool | `spawn-cli` | Slang → SPIR-V | [0004](adr/0004-in-house-graphics-api.md), [0014](adr/0014-shader-toolchain.md) | yes (`spawn-cli`, external binary pinned at `2026.22`) |
@@ -82,17 +82,17 @@ Rules ([ADR-0008](adr/0008-third-party-license-policy.md), root [Workspace](../A
 
 | Crate | License | Kind | Where | Purpose | In use |
 | --- | --- | --- | --- | --- | --- |
-| `uuid` | MIT/Apache-2.0 | dep | `spawn-assets`, `spawn-scene` | Asset and node IDs ([ADR-0015](adr/0015-asset-pipeline.md)) | no |
-| `blake3` | CC0/Apache-2.0 | dep | `spawn-assets`, packages | Content hashes and integrity | no |
+| `uuid` | MIT/Apache-2.0 | dep | `spawn-assets`, `spawn-scene` | Asset and node IDs ([ADR-0015](adr/0015-asset-pipeline.md)) | yes (`spawn-assets` 1.29, `std`) |
+| `blake3` | CC0/Apache-2.0 | dep | `spawn-assets`, packages | Content hashes and integrity | yes (`spawn-assets` 1.8, `pure`: cooking cache key and ID derivation) |
 | `lz4_flex` | MIT | dep | `spawn-assets`, `spawn-network` | Fast compression | no |
 | `zstd` or `ruzstd` (choose one) | BSD-3 / MIT | dep | packaging | Strong compression for archives | no |
-| `gltf` | MIT/Apache-2.0 | tool | `spawn-cli` | glTF parsing under the in-house importer | no |
+| `gltf` | MIT/Apache-2.0 | tool | `spawn-cli` | glTF parsing under the in-house importer | yes (`spawn-cli` 1.4, `names`; brings `serde_json` transitively as its JSON layer) |
 | `meshopt` | MIT | tool | `spawn-cli` | Vertex optimization, LODs, meshlets | no |
 | `mikktspace` | Zlib/Apache-2.0 | tool | `spawn-cli` | MikkTSpace tangents (match DCC tools) | no |
-| `png` | MIT/Apache-2.0 | tool | `spawn-cli` | PNG decoding | no |
-| `zune-jpeg` | MIT/Apache-2.0/Zlib | tool | `spawn-cli` | JPEG decoding | no |
+| `png` | MIT/Apache-2.0 | tool | `spawn-cli` | PNG decoding | yes (`spawn-cli` 0.18) |
+| `zune-jpeg` | MIT/Apache-2.0/Zlib | tool | `spawn-cli` | JPEG decoding | yes (`spawn-cli` 0.5, `std`) |
 | `exr` | BSD-3 | tool | `spawn-cli` | EXR (HDR) decoding | no |
-| `intel_tex_2` | MIT | tool | `spawn-cli` | BC7/BC6H/BC5 compression | no |
+| `intel_tex_2` | MIT | tool | `spawn-cli` | BC7/BC6H/BC5 compression | yes (`spawn-cli` 0.5, BC7; prebuilt ISPC kernels, links the C++ runtime) |
 | `rspirv` | Apache-2.0 | tool | `spawn-cli` | SPIR-V inspection if Slang reflection is insufficient | yes (`spawn-cli` 0.13) |
 | `notify` | CC0 | tool | `spawn-cli`, `spawn-editor` | File watching for hot reload | no |
 | `gpu-allocator` | MIT/Apache-2.0 | fallback | `spawn-render` | Replacement if the in-house allocator is not viable | no |

@@ -16,6 +16,13 @@
 //!   [`MeshDraw`], [`PackedMeshPushConstants`], [`MESH_VERTEX_STRIDE`],
 //!   [`MESH_VERTEX_ATTRIBUTES`], [`MESH_PUSH_CONSTANT_BYTES`],
 //!   [`MESH_PUSH_CONSTANT_RANGE`].
+//! - Textured meshes and sampled textures (ADR-0015): [`TexturedMeshVertex`],
+//!   [`TexturedMeshDescriptor`], [`TEXTURED_MESH_VERTEX_STRIDE`],
+//!   [`TEXTURED_MESH_VERTEX_ATTRIBUTES`], [`TEXTURED_MESH_DESCRIPTOR_BINDINGS`],
+//!   [`TextureHandle`], [`TextureFormat`], [`TextureDescriptor`], [`MipLevel`].
+//! - Versioned cooked asset payloads read from untrusted files: textures
+//!   (`SPNTEXR\0`, [`TextureDescriptor::decode_cooked`]) and static meshes with
+//!   submeshes and material parameters (`SPNMESH\0`, [`CookedMesh`]).
 //! - Cooked-shader binary contract and untrusted layout validator (ADR-0014):
 //!   [`CookedShader`], [`ShaderStage`], [`ShaderStageFlags`], [`VertexFormat`],
 //!   [`VertexInputAttribute`], [`DescriptorKind`], [`DescriptorBinding`],
@@ -37,6 +44,7 @@
 #![cfg_attr(not(feature = "vulkan"), forbid(unsafe_code))]
 
 mod allocator;
+mod cooked_mesh;
 mod depth;
 mod error;
 mod handle;
@@ -44,6 +52,7 @@ mod mesh;
 #[cfg(feature = "vulkan")]
 mod renderer;
 mod shader;
+mod texture;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 // The policy modules are used by the backend and compiled for their tests.
@@ -58,13 +67,18 @@ pub use allocator::{
     DEFAULT_HOST_VISIBLE_BLOCK_BYTES, DEFAULT_HOST_VISIBLE_BUDGET_BYTES, GpuAllocatorStats,
     GpuMemoryBudget,
 };
+pub use cooked_mesh::{
+    CookedMesh, CookedSubmesh, MAX_SUBMESHES, MESH_FORMAT_VERSION, MESH_MAGIC, NO_TEXTURE_SLOT,
+};
 pub use depth::REVERSED_Z_CLEAR_DEPTH;
 pub use error::{RenderError, RenderErrorKind};
-pub use handle::{MeshHandle, OffscreenTargetHandle, PipelineHandle, ShaderHandle};
+pub use handle::{MeshHandle, OffscreenTargetHandle, PipelineHandle, ShaderHandle, TextureHandle};
 pub use mesh::{
     CameraRelativeView, MAX_MESH_INDICES, MAX_MESH_VERTICES, MESH_PUSH_CONSTANT_BYTES,
     MESH_PUSH_CONSTANT_RANGE, MESH_VERTEX_ATTRIBUTES, MESH_VERTEX_STRIDE, MeshDescriptor, MeshDraw,
-    MeshVertex, PackedMeshPushConstants,
+    MeshVertex, PackedMeshPushConstants, TEXTURED_MESH_DESCRIPTOR_BINDINGS,
+    TEXTURED_MESH_VERTEX_ATTRIBUTES, TEXTURED_MESH_VERTEX_STRIDE, TexturedMeshDescriptor,
+    TexturedMeshVertex,
 };
 #[cfg(feature = "vulkan")]
 pub use renderer::Renderer;
@@ -74,6 +88,11 @@ pub use shader::{
     MAX_VERTEX_ATTRIBUTES, PipelineLayoutDesc, PushConstantRange, RUNTIME_DESCRIPTOR_COUNT,
     SHADER_FORMAT_VERSION, SHADER_MAGIC, SPIRV_MAGIC, ShaderLayoutExpectation, ShaderStage,
     ShaderStageFlags, VertexFormat, VertexInputAttribute, validate_graphics_pipeline_shaders,
+};
+pub use texture::{
+    MAX_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION, MAX_TEXTURE_MIP_LEVELS, MipLevel,
+    TEXTURE_FORMAT_VERSION, TEXTURE_MAGIC, TextureDescriptor, TextureFormat, full_mip_level_count,
+    mip_extent,
 };
 pub use types::{
     ClearColor, CullMode, FrameOutcome, FrontFace, GpuKind, GraphicsPipelineDescriptor,
