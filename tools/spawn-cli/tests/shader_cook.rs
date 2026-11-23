@@ -23,7 +23,8 @@ use spawn_cli::{
 };
 use spawn_render::{
     CookedShader, DescriptorBinding, DescriptorKind, PipelineLayoutDesc, PushConstantRange,
-    RUNTIME_DESCRIPTOR_COUNT, ShaderLayoutExpectation, ShaderStage, ShaderStageFlags, VertexFormat,
+    RUNTIME_DESCRIPTOR_COUNT, ShaderLayoutExpectation, ShaderStage, ShaderStageFlags,
+    TEXTURED_MESH_DESCRIPTOR_BINDINGS, TEXTURED_MESH_VERTEX_ATTRIBUTES, VertexFormat,
     VertexInputAttribute, validate_graphics_pipeline_shaders,
 };
 
@@ -877,7 +878,8 @@ fn run_live_slangc_verification() -> TestResult {
         slangc_path: None,
     })?;
     assert_eq!(report.compiler_version, SLANGC_VERSION);
-    assert_eq!(report.artifacts.len(), 4);
+    // triangle, mesh_3d and mesh_textured: one vertex and one fragment entry each.
+    assert_eq!(report.artifacts.len(), 6);
 
     let tri_vs = CookedShader::decode(&fs::read(out_dir.join("triangle.vs_main.spnshdr"))?)?;
     let tri_fs = CookedShader::decode(&fs::read(out_dir.join("triangle.fs_main.spnshdr"))?)?;
@@ -904,6 +906,22 @@ fn run_live_slangc_verification() -> TestResult {
             ],
             push_constants: PushConstantRange::new(128, ShaderStageFlags::VERTEX),
             descriptor_bindings: &[],
+        },
+    )?;
+
+    // ADR-0015 textured mesh: 48-byte vertex (uv at location 2) and the
+    // `(set 0, binding 0)` fragment combined image sampler `spawn-render` binds.
+    let textured_vs =
+        CookedShader::decode(&fs::read(out_dir.join("mesh_textured.vs_main.spnshdr"))?)?;
+    let textured_fs =
+        CookedShader::decode(&fs::read(out_dir.join("mesh_textured.fs_main.spnshdr"))?)?;
+    validate_graphics_pipeline_shaders(
+        &textured_vs,
+        &textured_fs,
+        &PipelineLayoutDesc {
+            vertex_inputs: &TEXTURED_MESH_VERTEX_ATTRIBUTES,
+            push_constants: PushConstantRange::new(128, ShaderStageFlags::VERTEX),
+            descriptor_bindings: &TEXTURED_MESH_DESCRIPTOR_BINDINGS,
         },
     )?;
 
